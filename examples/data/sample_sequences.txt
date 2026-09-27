@@ -1,0 +1,20 @@
+# Sample DNA sequences for testing Nucleotide Transformer models
+# These sequences represent various genomic contexts
+
+# Short promoter-like sequence
+ATTCCGAAATCGCTGACCGATCGTACGAAA
+
+# Longer sequence with repeats (simulating repetitive DNA elements)
+ATTTCTCTCTCTCTCTGAGATCGATCGATCGATATCTCTCGAGCTAGC
+
+# Gene-like sequence with coding potential
+ATGAAACGCTACGGTCGCTACGGCAAACGCTACGGTCGCTACGGCAAACGCTAG
+
+# Regulatory sequence with TATA box motif
+CCCGCGGTATATATAAAGCCGCGCTCGCGTCGCGTCGCGAAA
+
+# Random sequence for baseline comparison
+ACGTACGTACGTACGTACGTACGTACGTACGT
+
+# Longer complex sequence
+ATGGCGAAACGCTACGGTCGCTACGGCAAACGCTACGGTCGCTACGGCAAACGCTAGCGCGCGCATATATATAAAGCCGCGCTCGCGTCGCGTCGCGAAACCCGCGGTATATATAAAGCCGCGCTAG
