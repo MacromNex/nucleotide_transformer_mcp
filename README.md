@@ -62,39 +62,31 @@ This MCP server provides access to the Nucleotide Transformer, a state-of-the-ar
 - At least 4GB RAM (16GB+ recommended for large models)
 - Optional: CUDA-capable GPU for accelerated inference
 
-### Create Environment
+### Quick Setup
 
-Please follow the procedure outlined in `reports/step3_environment.md` for detailed setup instructions. A quick setup workflow is shown below:
+The easiest way to set up the environment is using the provided setup script:
 
 ```bash
-# Navigate to the MCP directory
-cd /home/xux/Desktop/NucleicMCP/NucleicMCP/tool-mcps/nucleotide_transformer_mcp
-
-# Determine package manager (prefer mamba over conda)
-if command -v mamba &> /dev/null; then
-    PKG_MGR="mamba"
-else
-    PKG_MGR="conda"
-fi
-echo "Using package manager: $PKG_MGR"
-
-# Create conda environment
-$PKG_MGR create -p ./env python=3.10 pip -y
-
-# Activate environment
-$PKG_MGR activate ./env
+cd nucleotide_transformer_mcp
+bash quick_setup.sh
 ```
 
-### Install Dependencies
+This will automatically create the environment and install all dependencies including JAX, PyTorch, and the Nucleotide Transformer package.
+
+### Manual Installation (Alternative)
+
+If you prefer manual installation:
 
 ```bash
+# Create conda environment
+mamba create -p ./env python=3.10 pip -y
+mamba activate ./env
+
 # Core MCP dependencies
 pip install fastmcp loguru click pandas numpy tqdm
 
 # ML dependencies for nucleotide transformer
-pip install "jax>=0.3.25" "jaxlib>=0.3.25" "dm-haiku>=0.0.9" \
-    "transformers>=4.52.4" "torch>=2.7.1" "einops>=0.8.1" \
-    "matplotlib>=3.5.0" "seaborn>=0.11.0" "pyfaidx>=0.7.0"
+pip install jax jaxlib dm-haiku transformers torch einops matplotlib seaborn pyfaidx
 
 # Install nucleotide transformer package
 cd repo/nucleotide-transformer
