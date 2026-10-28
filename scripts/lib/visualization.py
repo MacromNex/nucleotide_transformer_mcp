@@ -9,12 +9,37 @@ import numpy as np
 import matplotlib.pyplot as plt
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
+from .tokens import content_token_indices
+
+
+def normalize_attention_submatrix(attention) -> np.ndarray:
+    """Renormalize each row after selecting a content-token submatrix."""
+    matrix = np.asarray(attention, dtype=np.float64)
+    if matrix.ndim != 2:
+        raise ValueError("attention submatrix must be two-dimensional")
+    if matrix.size == 0:
+        return matrix.copy()
+    matrix = np.clip(matrix, a_min=0.0, a_max=None)
+    row_sums = matrix.sum(axis=1, keepdims=True)
+    safe_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+    normalized = matrix / safe_sums
+    normalized[row_sums[:, 0] == 0.0] = 0.0
+    return normalized
+
+
 def save_attention_plot(fig, file_path: Path, dpi: int = 300) -> None:
     """Save attention plot to file. Inlined for simplicity."""
     file_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(file_path, dpi=dpi, bbox_inches='tight')
 
-def create_attention_visualization(attention_maps, tokens_str, sequences, config: Dict[str, Any]):
+def create_attention_visualization(
+    attention_maps,
+    tokens_str,
+    token_ids,
+    sequences,
+    config: Dict[str, Any],
+    pad_token_id: int,
+):
     """Create attention visualization plots."""
     batch_size = attention_maps.shape[0]
 
@@ -39,12 +64,19 @@ def create_attention_visualization(attention_maps, tokens_str, sequences, config
     attention_stats = []
 
     for seq_id in range(batch_size):
-        # Get sequence length (excluding CLS token and padding)
         tokens = tokens_str[seq_id]
-        seq_length = len([t for t in tokens[1:] if t != '<PAD>'])
+        token_indices = content_token_indices(
+            tokens,
+            token_ids=token_ids[seq_id],
+            pad_token_id=pad_token_id,
+        )
 
-        # Extract attention map for this sequence (exclude CLS token)
-        attention = attention_maps[seq_id, 1:(seq_length + 1), 1:(seq_length + 1)]
+        # Exclude CLS and padding from attention display and statistics.
+        raw_attention = np.asarray(attention_maps[seq_id])[
+            np.ix_(token_indices, token_indices)
+        ]
+        attention = normalize_attention_submatrix(raw_attention)
+        seq_length = len(token_indices)
 
         # Create plot
         ax = axes[seq_id] if batch_size > 1 else axes[0]
@@ -56,7 +88,7 @@ def create_attention_visualization(attention_maps, tokens_str, sequences, config
         fig.colorbar(im, cax=cax, orientation="vertical")
 
         # Set labels
-        sequence_tokens = tokens[1:(seq_length + 1)]
+        sequence_tokens = [tokens[index] for index in token_indices]
         ax.set_xticks(list(range(seq_length)))
         ax.set_yticks(list(range(seq_length)))
         ax.set_xticklabels(sequence_tokens, rotation=45, ha='right')
@@ -75,11 +107,13 @@ def create_attention_visualization(attention_maps, tokens_str, sequences, config
         attention_stats.append({
             'sequence_id': seq_id + 1,
             'sequence': sequences[seq_id],
-            'max_attention': float(max_attention),
-            'mean_attention': float(mean_attention),
+            'max_attention': float(np.max(raw_attention)),
+            'mean_attention': float(np.mean(raw_attention)),
+            'mean_row_mass': float(np.mean(raw_attention.sum(axis=1))),
+            'display_renormalized': True,
             'diagonal_attention': float(diagonal_attention),
-            'most_attended_from': tokens[max_pos[0] + 1],
-            'most_attended_to': tokens[max_pos[1] + 1],
+            'most_attended_from': sequence_tokens[max_pos[0]],
+            'most_attended_to': sequence_tokens[max_pos[1]],
             'attention_shape': attention.shape
         })
 

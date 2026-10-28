@@ -33,6 +33,7 @@ import haiku as hk
 from nucleotide_transformer.pretrained import get_pretrained_model
 
 from lib.results import artifact_metadata, write_result_json
+from lib.tokens import content_token_indices
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -132,7 +133,7 @@ def tokenize_dna_sequences(sequences: List[str], tokenizer):
     tokens_ids = [b[1] for b in batch_tokenized]
     tokens_str = [b[0] for b in batch_tokenized]
     tokens = jnp.asarray(tokens_ids, dtype=jnp.int32)
-    return tokens, tokens_str
+    return tokens, tokens_str, tokens_ids
 
 def predict_nucleotide_probabilities(parameters, forward_fn, tokens):
     """Predict nucleotide probabilities for each position."""
@@ -148,24 +149,36 @@ def predict_nucleotide_probabilities(parameters, forward_fn, tokens):
 
     return probabilities, logits
 
-def analyze_nucleotide_predictions(probabilities, tokens_str, sequences, tokenizer, top_k: int = 5):
+def analyze_nucleotide_predictions(
+    probabilities,
+    tokens_str,
+    token_ids,
+    sequences,
+    tokenizer,
+    top_k: int = 5,
+):
     """Analyze and format prediction results."""
     results = []
 
     for seq_id in range(len(sequences)):
         tokens = tokens_str[seq_id]
-        seq_length = len([t for t in tokens[1:] if t != '<PAD>'])
-
-        # Get probabilities for this sequence (exclude CLS token and padding)
-        seq_probs = probabilities[seq_id, 1:(seq_length + 1)]
-        seq_tokens = tokens[1:(seq_length + 1)]
+        content_indices = content_token_indices(
+            tokens,
+            token_ids=token_ids[seq_id],
+            pad_token_id=tokenizer.pad_token_id,
+        )
+        sequence_probabilities = np.asarray(probabilities[seq_id])
 
         seq_results = []
 
-        for pos_id, (token, prob_dist) in enumerate(zip(seq_tokens, seq_probs)):
+        for pos_id, token_index in enumerate(content_indices):
+            token = tokens[token_index]
+            prob_dist = sequence_probabilities[token_index]
             # Get top-k predictions
-            sorted_indices = jnp.argsort(-prob_dist)
+            sorted_indices = np.argsort(-prob_dist)
             sorted_probs = prob_dist[sorted_indices]
+            actual_token_id = tokenizer.token_to_id(token)
+            actual_probability = float(prob_dist[actual_token_id])
 
             position_results = []
 
@@ -183,20 +196,21 @@ def analyze_nucleotide_predictions(probabilities, tokens_str, sequences, tokeniz
             seq_results.append({
                 'position': pos_id + 1,
                 'actual_token': token,
+                'actual_probability': actual_probability,
                 'predictions': position_results
             })
 
         results.append({
             'sequence_id': seq_id + 1,
             'sequence': sequences[seq_id],
-            'length': seq_length,
+            'length': len(content_indices),
             'positions': seq_results
         })
 
     return results
 
 def calculate_prediction_metrics(results: List[Dict]) -> Dict[str, Any]:
-    """Calculate prediction accuracy and perplexity metrics."""
+    """Calculate top-1 accuracy and full-vocabulary reconstruction perplexity."""
     total_positions = 0
     correct_predictions = 0
     total_perplexity = 0.0
@@ -217,15 +231,13 @@ def calculate_prediction_metrics(results: List[Dict]) -> Dict[str, Any]:
                 correct_predictions += 1
                 seq_correct += 1
 
-            # Calculate perplexity contribution
-            actual_prob = 0.0
-            for pred in pos_result['predictions']:
-                if pred['is_correct']:
-                    actual_prob = pred['probability']
-                    break
-
-            if actual_prob > 0:
-                seq_perplexity -= np.log(actual_prob)
+            actual_prob = float(pos_result['actual_probability'])
+            if not 0.0 < actual_prob <= 1.0:
+                raise ValueError(
+                    "actual_probability must be in (0, 1], "
+                    f"got {actual_prob!r}"
+                )
+            seq_perplexity -= np.log(actual_prob)
 
         seq_accuracy = seq_correct / seq_positions if seq_positions > 0 else 0.0
         seq_perplexity = np.exp(seq_perplexity / seq_positions) if seq_positions > 0 else float('inf')
@@ -247,7 +259,8 @@ def calculate_prediction_metrics(results: List[Dict]) -> Dict[str, Any]:
         'total_correct': correct_predictions,
         'total_positions': total_positions,
         'average_perplexity': total_perplexity,
-        'sequence_metrics': sequence_metrics
+        'sequence_metrics': sequence_metrics,
+        'metric_semantics': 'unmasked_reconstruction',
     }
 
 # ==============================================================================
@@ -304,7 +317,7 @@ def run_nucleotide_prediction(
     )
 
     # Tokenize sequences
-    tokens, tokens_str = tokenize_dna_sequences(sequences, tokenizer)
+    tokens, tokens_str, token_ids = tokenize_dna_sequences(sequences, tokenizer)
 
     # Predict probabilities
     probabilities, logits = predict_nucleotide_probabilities(
@@ -313,7 +326,12 @@ def run_nucleotide_prediction(
 
     # Analyze predictions
     prediction_results = analyze_nucleotide_predictions(
-        probabilities, tokens_str, sequences, tokenizer, config["top_k"]
+        probabilities,
+        tokens_str,
+        token_ids,
+        sequences,
+        tokenizer,
+        config["top_k"],
     )
 
     # Calculate metrics
@@ -363,7 +381,7 @@ def _result_payload(result: Dict[str, Any], output_file: Optional[str]) -> Dict[
         "max_positions": result["metadata"]["config"]["max_positions"],
         "num_sequences": result["metadata"]["num_sequences"],
         "probability_shape": list(result["probabilities"].shape),
-        "metric_semantics": "unmasked_reconstruction",
+        "metric_semantics": result["metrics"]["metric_semantics"],
         "metrics": result["metrics"],
         "artifact": artifact,
         "output_file": result["output_file"],
