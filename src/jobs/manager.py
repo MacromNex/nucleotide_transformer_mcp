@@ -1,264 +1,505 @@
 #!/usr/bin/env python3
-"""Job management for long-running tasks."""
+"""Persistent job management for model workers.
 
-import uuid
+The MCP server creates jobs; a detached supervisor owns each worker process.
+Both sync and async paths use the same JSON result contract.
+"""
+
+from __future__ import annotations
+
+import hashlib
 import json
+import os
+import re
+import signal
 import subprocess
-import threading
-from pathlib import Path
-from datetime import datetime
-from typing import Optional, Dict, Any
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, Optional
+
 from loguru import logger
 
-class JobStatus(Enum):
+
+JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+DEFAULT_SCHEDULER = Path("/data1024/macromnex/runtime/gpu/with_gpu.py")
+DEFAULT_PROFILE = "nucleotide_transformer_mcp"
+
+
+class JobStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
-class JobManager:
-    """Manages asynchronous job execution."""
 
-    def __init__(self, jobs_dir: Path = None):
-        self.jobs_dir = jobs_dir or Path(__file__).parent.parent.parent / "jobs"
+class JobError(RuntimeError):
+    """A job failed and its diagnostic should be returned to the caller."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def read_json(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def file_metadata(path: Path) -> Dict[str, Any]:
+    resolved = path.resolve()
+    digest = hashlib.sha256()
+    with resolved.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return {
+        "path": str(resolved),
+        "bytes": resolved.stat().st_size,
+        "sha256": digest.hexdigest(),
+        "format": resolved.suffix.lstrip(".").lower(),
+    }
+
+
+def _gpu_present() -> bool:
+    return Path("/dev/nvidia0").exists() and (
+        subprocess.run(
+            ["sh", "-c", "command -v nvidia-smi >/dev/null 2>&1"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def resolve_device(device: Optional[str] = None) -> str:
+    requested = (device or os.getenv("NT_MCP_DEVICE", "auto")).strip().lower()
+    if requested not in {"auto", "gpu", "cpu"}:
+        raise ValueError("NT_MCP_DEVICE must be auto, gpu, or cpu")
+    if requested == "auto":
+        return "gpu" if _gpu_present() else "cpu"
+    if requested == "gpu" and not _gpu_present():
+        raise RuntimeError("GPU requested but no NVIDIA device is available")
+    return requested
+
+
+def _append_argument(command: list[str], key: str, value: Any) -> None:
+    if value is None or value is False:
+        return
+    flag = f"--{key.replace('_', '-')}"
+    if value is True:
+        command.append(flag)
+        return
+    if isinstance(value, (list, tuple)):
+        command.append(flag)
+        command.extend(str(item) for item in value)
+        return
+    command.extend([flag, str(value)])
+
+
+def build_script_command(
+    script_path: str | Path,
+    args: Dict[str, Any],
+    result_json: str | Path,
+    *,
+    device: Optional[str] = None,
+) -> list[str]:
+    """Build an absolute-interpreter command, optionally through the GPU queue."""
+    script = str(Path(script_path).resolve())
+    result_path = str(Path(result_json).resolve())
+    worker_command = [sys.executable, script]
+    for key, value in args.items():
+        _append_argument(worker_command, key, value)
+    worker_command.extend(["--result-json", result_path])
+
+    if resolve_device(device) == "cpu":
+        return worker_command
+
+    scheduler = Path(
+        os.getenv("NT_MCP_GPU_SCHEDULER", str(DEFAULT_SCHEDULER))
+    ).resolve()
+    profile = os.getenv("NT_MCP_GPU_PROFILE", DEFAULT_PROFILE)
+    timeout = os.getenv("NT_MCP_GPU_TIMEOUT", "3600")
+    command = [
+        sys.executable,
+        str(scheduler),
+        "run",
+        "--project",
+        profile,
+        "--profile",
+        profile,
+        "--device",
+        os.getenv("NT_MCP_GPU_DEVICE", "0"),
+        "--timeout",
+        timeout,
+        "--",
+    ]
+    command.extend(worker_command)
+    return command
+
+
+def _pid_alive(pid: Optional[int]) -> bool:
+    if not pid or pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        fields = stat_path.read_text().split()
+        if len(fields) > 2 and fields[2] == "Z":
+            return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+class JobManager:
+    """Create, supervise, inspect, and cancel persistent model jobs."""
+
+    def __init__(
+        self,
+        jobs_dir: Optional[Path] = None,
+        *,
+        reconcile: bool = True,
+    ) -> None:
+        default_root = (
+            Path("/data1024/macromnex/evidence")
+            / Path(__file__).resolve().parents[2].name
+            / "jobs"
+        )
+        self.jobs_dir = Path(
+            jobs_dir or os.getenv("NT_MCP_JOBS_DIR") or default_root
+        ).resolve()
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
-        self._running_jobs: Dict[str, subprocess.Popen] = {}
+        self._supervisors: Dict[str, subprocess.Popen] = {}
         logger.info(f"JobManager initialized with jobs_dir: {self.jobs_dir}")
+        if reconcile:
+            self.reconcile()
+
+    def _job_dir(self, job_id: str) -> Path:
+        if not JOB_ID_PATTERN.fullmatch(job_id):
+            raise ValueError(f"Invalid job_id: {job_id!r}")
+        job_dir = (self.jobs_dir / job_id).resolve()
+        if job_dir.parent != self.jobs_dir:
+            raise ValueError(f"Invalid job_id: {job_id!r}")
+        return job_dir
+
+    def _status_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "status.json"
+
+    def _save_status(self, job_id: str, payload: Dict[str, Any]) -> None:
+        payload["updated_at"] = utc_now()
+        atomic_write_json(self._status_path(job_id), payload)
+
+    def _load_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+        return read_json(self._status_path(job_id))
+
+    def _create_job(
+        self,
+        script_path: str | Path,
+        args: Dict[str, Any],
+        job_name: Optional[str],
+        *,
+        default_artifact_name: Optional[str],
+        artifact_argument: str,
+    ) -> tuple[str, Path, Dict[str, Any]]:
+        job_id = uuid.uuid4().hex[:8]
+        job_dir = self._job_dir(job_id)
+        job_dir.mkdir(parents=True, exist_ok=False)
+        request_args = dict(args)
+        if default_artifact_name and not request_args.get(artifact_argument):
+            request_args[artifact_argument] = str(
+                job_dir / default_artifact_name
+            )
+        request = {
+            "job_id": job_id,
+            "job_name": job_name or f"job_{job_id}",
+            "script": str(Path(script_path).resolve()),
+            "args": request_args,
+            "created_at": utc_now(),
+        }
+        atomic_write_json(job_dir / "request.json", request)
+        status = {
+            "job_id": job_id,
+            "job_name": request["job_name"],
+            "status": JobStatus.PENDING.value,
+            "created_at": request["created_at"],
+            "started_at": None,
+            "completed_at": None,
+            "pid": None,
+            "interpreter": sys.executable,
+            "exit_code": None,
+            "error": None,
+            "artifacts": [],
+        }
+        self._save_status(job_id, status)
+        return job_id, job_dir, request
+
+    def _start_supervisor(self, job_id: str, job_dir: Path) -> subprocess.Popen:
+        supervisor = Path(__file__).with_name("supervisor.py")
+        with (job_dir / "supervisor.log").open("a", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                [sys.executable, str(supervisor), str(job_dir)],
+                cwd=str(Path(__file__).resolve().parents[2]),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
+        status = self._load_status(job_id) or {}
+        status["supervisor_pid"] = process.pid
+        self._save_status(job_id, status)
+        self._supervisors[job_id] = process
+        return process
 
     def submit_job(
         self,
-        script_path: str,
+        script_path: str | Path,
         args: Dict[str, Any],
-        job_name: str = None
+        job_name: Optional[str] = None,
+        *,
+        default_artifact_name: Optional[str] = None,
+        artifact_argument: str = "output",
     ) -> Dict[str, Any]:
-        """Submit a new job for background execution.
-
-        Args:
-            script_path: Path to the script to run
-            args: Arguments to pass to the script
-            job_name: Optional name for the job
-
-        Returns:
-            Dict with job_id and status
-        """
-        job_id = str(uuid.uuid4())[:8]
-        job_dir = self.jobs_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save job metadata
-        metadata = {
-            "job_id": job_id,
-            "job_name": job_name or f"job_{job_id}",
-            "script": script_path,
-            "args": args,
-            "status": JobStatus.PENDING.value,
-            "submitted_at": datetime.now().isoformat(),
-            "started_at": None,
-            "completed_at": None,
-            "error": None
-        }
-
-        self._save_metadata(job_id, metadata)
+        job_id, job_dir, _ = self._create_job(
+            script_path,
+            args,
+            job_name,
+            default_artifact_name=default_artifact_name,
+            artifact_argument=artifact_argument,
+        )
+        self._start_supervisor(job_id, job_dir)
         logger.info(f"Job {job_id} submitted: {job_name}")
-
-        # Start job in background
-        self._start_job(job_id, script_path, args, job_dir)
-
         return {
             "status": "submitted",
             "job_id": job_id,
-            "message": f"Job submitted. Use get_job_status('{job_id}') to check progress."
+            "job_dir": str(job_dir),
+            "message": f"Job submitted. Use get_job_status('{job_id}') to check progress.",
         }
 
-    def _start_job(self, job_id: str, script_path: str, args: Dict, job_dir: Path):
-        """Start job execution in background thread."""
-        def run_job():
-            metadata = self._load_metadata(job_id)
-            metadata["status"] = JobStatus.RUNNING.value
-            metadata["started_at"] = datetime.now().isoformat()
-            self._save_metadata(job_id, metadata)
-            logger.info(f"Job {job_id} started")
-
-            try:
-                # Build command
-                cmd = ["python", script_path]
-                for key, value in args.items():
-                    if value is not None:
-                        # Convert underscore to hyphen for CLI args
-                        cli_key = key.replace("_", "-")
-
-                        if key == "sequences":
-                            # Handle list of sequences - convert to multiple --sequences args
-                            if isinstance(value, list):
-                                for seq in value:
-                                    cmd.extend([f"--{cli_key}", str(seq)])
-                            else:
-                                cmd.extend([f"--{cli_key}", str(value)])
-                        else:
-                            cmd.extend([f"--{cli_key}", str(value)])
-
-                # Set output paths
-                output_file = job_dir / "result.json"
-                cmd.extend(["--output", str(output_file)])
-
-                # Run script
-                log_file = job_dir / "job.log"
-                with open(log_file, 'w') as log:
-                    process = subprocess.Popen(
-                        cmd,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        cwd=str(Path(script_path).parent.parent)
-                    )
-                    self._running_jobs[job_id] = process
-                    process.wait()
-
-                # Update status
-                if process.returncode == 0:
-                    metadata["status"] = JobStatus.COMPLETED.value
-                    logger.info(f"Job {job_id} completed successfully")
-                else:
-                    metadata["status"] = JobStatus.FAILED.value
-                    metadata["error"] = f"Process exited with code {process.returncode}"
-                    logger.error(f"Job {job_id} failed with exit code {process.returncode}")
-
-            except Exception as e:
-                metadata["status"] = JobStatus.FAILED.value
-                metadata["error"] = str(e)
-                logger.error(f"Job {job_id} failed: {e}")
-
-            finally:
-                metadata["completed_at"] = datetime.now().isoformat()
-                self._save_metadata(job_id, metadata)
-                self._running_jobs.pop(job_id, None)
-
-        thread = threading.Thread(target=run_job, daemon=True)
-        thread.start()
-
-    def get_job_status(self, job_id: str) -> Dict[str, Any]:
-        """Get status of a submitted job."""
-        metadata = self._load_metadata(job_id)
-        if not metadata:
-            return {"status": "error", "error": f"Job {job_id} not found"}
-
-        result = {
-            "job_id": job_id,
-            "job_name": metadata.get("job_name"),
-            "status": metadata["status"],
-            "submitted_at": metadata.get("submitted_at"),
-            "started_at": metadata.get("started_at"),
-            "completed_at": metadata.get("completed_at")
-        }
-
-        if metadata["status"] == JobStatus.FAILED.value:
-            result["error"] = metadata.get("error")
-
+    def run_sync(
+        self,
+        script_path: str | Path,
+        args: Dict[str, Any],
+        *,
+        timeout: float = 1800,
+        artifact_argument: str = "output",
+    ) -> Dict[str, Any]:
+        job_id, job_dir, _ = self._create_job(
+            script_path,
+            args,
+            "sync",
+            default_artifact_name=None,
+            artifact_argument=artifact_argument,
+        )
+        self._start_supervisor(job_id, job_dir)
+        status = self.wait_for_terminal(job_id, timeout=timeout)
+        if status["status"] != JobStatus.COMPLETED.value:
+            raise JobError(self._failure_message(job_id, status))
+        result = self.get_job_result(job_id)
+        result["job_id"] = job_id
+        result["job_dir"] = str(job_dir)
         return result
 
-    def get_job_result(self, job_id: str) -> Dict[str, Any]:
-        """Get results of a completed job."""
-        metadata = self._load_metadata(job_id)
-        if not metadata:
-            return {"status": "error", "error": f"Job {job_id} not found"}
+    def wait_for_terminal(
+        self,
+        job_id: str,
+        *,
+        timeout: float = 1800,
+        poll_interval: float = 0.2,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self._load_status(job_id)
+            if status is None:
+                raise FileNotFoundError(f"Job {job_id} not found")
+            if status.get("status") in TERMINAL_STATUSES:
+                self._reap(job_id)
+                return status
+            pid = status.get("supervisor_pid") or status.get("pid")
+            if status.get("status") == JobStatus.RUNNING.value and not _pid_alive(pid):
+                time.sleep(1.0)
+                status = self._load_status(job_id) or status
+                if status.get("status") not in TERMINAL_STATUSES:
+                    status.update(
+                        {
+                            "status": JobStatus.FAILED.value,
+                            "completed_at": utc_now(),
+                            "error": "Worker was interrupted or orphaned",
+                        }
+                    )
+                    self._save_status(job_id, status)
+                    return status
+            time.sleep(poll_interval)
+        raise TimeoutError(f"Job {job_id} did not finish within {timeout}s")
 
-        if metadata["status"] != JobStatus.COMPLETED.value:
+    def _reap(self, job_id: str) -> None:
+        process = self._supervisors.pop(job_id, None)
+        if process is not None:
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def reconcile(self) -> None:
+        for status_path in self.jobs_dir.glob("*/status.json"):
+            status = read_json(status_path)
+            if not status or status.get("status") not in {
+                JobStatus.PENDING.value,
+                JobStatus.RUNNING.value,
+            }:
+                continue
+            pid = status.get("supervisor_pid") or status.get("pid")
+            if _pid_alive(pid):
+                continue
+            job_id = status.get("job_id") or status_path.parent.name
+            status.update(
+                {
+                    "status": JobStatus.FAILED.value,
+                    "completed_at": utc_now(),
+                    "error": "Worker was interrupted or orphaned",
+                }
+            )
+            self._save_status(job_id, status)
+
+    def _failure_message(self, job_id: str, status: Dict[str, Any]) -> str:
+        message = status.get("error") or (
+            f"Job {job_id} failed with exit code {status.get('exit_code')}"
+        )
+        log = self._job_dir(job_id) / "job.log"
+        if log.exists():
+            tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            if tail:
+                message = f"{message}\n" + "\n".join(tail)
+        return message
+
+    def get_job_status(self, job_id: str) -> Dict[str, Any]:
+        status = self._load_status(job_id)
+        if not status:
+            return {"status": "error", "error": f"Job {job_id} not found"}
+        return status
+
+    def get_job_result(self, job_id: str) -> Dict[str, Any]:
+        status = self._load_status(job_id)
+        if not status:
+            return {"status": "error", "error": f"Job {job_id} not found"}
+        if status["status"] != JobStatus.COMPLETED.value:
             return {
                 "status": "error",
-                "error": f"Job not completed. Current status: {metadata['status']}"
+                "job_status": status["status"],
+                "error": self._failure_message(job_id, status),
             }
-
-        # Load output
-        job_dir = self.jobs_dir / job_id
-        output_file = job_dir / "result.json"
-
-        if output_file.exists():
-            try:
-                with open(output_file) as f:
-                    result = json.load(f)
-                return {"status": "success", "result": result}
-            except Exception as e:
-                logger.error(f"Failed to load result for job {job_id}: {e}")
-                return {"status": "error", "error": f"Failed to load result: {e}"}
-        else:
-            return {"status": "error", "error": "Output file not found"}
+        result_path = self._job_dir(job_id) / "result.json"
+        result = read_json(result_path)
+        if result is None:
+            return {
+                "status": "error",
+                "job_status": status["status"],
+                "error": "Result manifest missing or invalid",
+            }
+        return {
+            "status": "success",
+            "job_status": status["status"],
+            "result": result,
+            "artifacts": status.get("artifacts", []),
+        }
 
     def get_job_log(self, job_id: str, tail: int = 50) -> Dict[str, Any]:
-        """Get log output from a job."""
-        job_dir = self.jobs_dir / job_id
+        job_dir = self._job_dir(job_id)
         log_file = job_dir / "job.log"
-
         if not log_file.exists():
             return {"status": "error", "error": f"Log not found for job {job_id}"}
-
-        try:
-            with open(log_file) as f:
-                lines = f.readlines()
-
-            return {
-                "status": "success",
-                "job_id": job_id,
-                "log_lines": lines[-tail:] if tail else lines,
-                "total_lines": len(lines)
-            }
-        except Exception as e:
-            return {"status": "error", "error": f"Failed to read log: {e}"}
+        lines = log_file.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines(keepends=True)
+        return {
+            "status": "success",
+            "job_id": job_id,
+            "log_lines": lines[-tail:] if tail else lines,
+            "total_lines": len(lines),
+        }
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
-        """Cancel a running job."""
-        if job_id in self._running_jobs:
-            process = self._running_jobs[job_id]
-            process.terminate()
+        status = self._load_status(job_id)
+        if not status:
+            return {"status": "error", "error": f"Job {job_id} not found"}
+        if status["status"] in TERMINAL_STATUSES:
+            return {
+                "status": "error",
+                "error": f"Job {job_id} is already {status['status']}",
+            }
+        pid = status.get("supervisor_pid") or status.get("pid")
+        if not _pid_alive(pid):
+            self.reconcile()
+            return {"status": "error", "error": f"Job {job_id} is not running"}
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        status.update(
+            {
+                "status": JobStatus.CANCELLED.value,
+                "completed_at": utc_now(),
+                "exit_code": -signal.SIGTERM,
+                "error": "Cancelled by user",
+            }
+        )
+        self._save_status(job_id, status)
+        return {"status": "success", "message": f"Job {job_id} cancelled"}
 
-            metadata = self._load_metadata(job_id)
-            if metadata:
-                metadata["status"] = JobStatus.CANCELLED.value
-                metadata["completed_at"] = datetime.now().isoformat()
-                self._save_metadata(job_id, metadata)
-
-            logger.info(f"Job {job_id} cancelled")
-            return {"status": "success", "message": f"Job {job_id} cancelled"}
-
-        return {"status": "error", "error": f"Job {job_id} not running"}
-
-    def list_jobs(self, status: Optional[str] = None) -> Dict[str, Any]:
-        """List all jobs, optionally filtered by status."""
+    def list_jobs(self, status_filter: Optional[str] = None) -> Dict[str, Any]:
+        if status_filter and status_filter not in {
+            item.value for item in JobStatus
+        }:
+            return {"status": "error", "error": f"Invalid status: {status_filter}"}
         jobs = []
-        for job_dir in self.jobs_dir.iterdir():
-            if job_dir.is_dir():
-                metadata = self._load_metadata(job_dir.name)
-                if metadata:
-                    if status is None or metadata["status"] == status:
-                        jobs.append({
-                            "job_id": metadata["job_id"],
-                            "job_name": metadata.get("job_name"),
-                            "status": metadata["status"],
-                            "submitted_at": metadata.get("submitted_at")
-                        })
-
-        # Sort by submission time (most recent first)
-        jobs.sort(key=lambda x: x.get("submitted_at", ""), reverse=True)
-
+        for status_path in self.jobs_dir.glob("*/status.json"):
+            status = read_json(status_path)
+            if not status:
+                continue
+            if status_filter and status.get("status") != status_filter:
+                continue
+            jobs.append(
+                {
+                    "job_id": status["job_id"],
+                    "job_name": status.get("job_name"),
+                    "status": status.get("status"),
+                    "created_at": status.get("created_at"),
+                    "started_at": status.get("started_at"),
+                    "completed_at": status.get("completed_at"),
+                }
+            )
+        jobs.sort(key=lambda item: item.get("created_at") or "", reverse=True)
         return {"status": "success", "jobs": jobs, "total": len(jobs)}
 
-    def _save_metadata(self, job_id: str, metadata: Dict):
-        """Save job metadata to disk."""
-        meta_file = self.jobs_dir / job_id / "metadata.json"
-        meta_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(meta_file, 'w') as f:
-            json.dump(metadata, f, indent=2)
 
-    def _load_metadata(self, job_id: str) -> Optional[Dict]:
-        """Load job metadata from disk."""
-        meta_file = self.jobs_dir / job_id / "metadata.json"
-        if meta_file.exists():
-            try:
-                with open(meta_file) as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"Failed to load metadata for job {job_id}: {e}")
-        return None
-
-# Global job manager instance
-job_manager = JobManager()
+default_jobs_dir = (
+    Path("/data1024/macromnex/evidence")
+    / Path(__file__).resolve().parents[2].name
+    / "jobs"
+)
+job_manager = JobManager(default_jobs_dir)

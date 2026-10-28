@@ -29,6 +29,7 @@ import jax.numpy as jnp
 sys.path.insert(0, str(Path(__file__).parent))
 from lib.io import load_sequences_from_file, save_embeddings_npz, load_json_config
 from lib.models import load_nucleotide_model_for_embedding, tokenize_dna_sequences, AVAILABLE_MODELS
+from lib.results import artifact_metadata, write_result_json
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -183,7 +184,27 @@ def run_dna_embedding(
 # ==============================================================================
 # CLI Interface
 # ==============================================================================
-def main():
+def _result_payload(result: Dict[str, Any], output_file: Optional[str]) -> Dict[str, Any]:
+    artifact = None
+    if output_file:
+        artifact = artifact_metadata(output_file)
+    model_config = result["metadata"]["model_config"]
+    return {
+        "status": "success",
+        "operation": "dna_embedding_v2",
+        "model": model_config["model_name"],
+        "layer": result["metadata"]["config"]["layer"],
+        "max_positions": result["metadata"]["config"]["max_positions"],
+        "num_sequences": result["metadata"]["num_sequences"],
+        "embedding_shape": list(result["mean_embeddings"].shape),
+        "sequence_lengths": result["sequence_lengths"].tolist(),
+        "finite": bool(np.isfinite(result["mean_embeddings"]).all()),
+        "artifact": artifact,
+        "output_file": result["output_file"],
+    }
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
@@ -195,6 +216,7 @@ def main():
     parser.add_argument('--model', choices=AVAILABLE_MODELS, help='Model to use')
     parser.add_argument('--layer', type=int, help='Layer to extract embeddings from')
     parser.add_argument('--max-positions', type=int, help='Maximum sequence positions')
+    parser.add_argument('--result-json', help='Write a JSON execution manifest')
 
     args = parser.parse_args()
 
@@ -207,9 +229,9 @@ def main():
     overrides = {}
     if args.model:
         overrides['model'] = args.model
-    if args.layer:
+    if args.layer is not None:
         overrides['layer'] = args.layer
-    if args.max_positions:
+    if args.max_positions is not None:
         overrides['max_positions'] = args.max_positions
 
     try:
@@ -227,11 +249,25 @@ def main():
         if result['output_file']:
             print(f"   Saved to: {result['output_file']}")
 
-        return result
+        if args.result_json:
+            write_result_json(
+                args.result_json,
+                _result_payload(result, result["output_file"]),
+            )
+        return 0
 
     except Exception as e:
-        print(f"❌ Error: {e}")
-        return None
+        print(f"❌ Error: {e}", file=sys.stderr)
+        if args.result_json:
+            write_result_json(
+                args.result_json,
+                {
+                    "status": "error",
+                    "operation": "dna_embedding_v2",
+                    "error": str(e),
+                },
+            )
+        return 1
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

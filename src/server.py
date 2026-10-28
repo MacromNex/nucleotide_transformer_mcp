@@ -1,101 +1,120 @@
 #!/usr/bin/env python3
-"""MCP Server for nucleotide-transformer
+"""MCP server for nucleotide-transformer.
 
-Provides both synchronous and asynchronous (submit) APIs for DNA analysis tools.
+Model work runs in persistent supervised workers. The server only handles
+JSON-safe summaries and job state.
 """
 
-from fastmcp import FastMCP
-from pathlib import Path
-from typing import Optional, List, Union, Dict, Any
-import sys
-import json
+from __future__ import annotations
 
-# Setup paths
+import os
+import sys
+from pathlib import Path
+from typing import Any, List, Optional
+
+from fastmcp import FastMCP
+from loguru import logger
+
+
 SCRIPT_DIR = Path(__file__).parent.resolve()
 MCP_ROOT = SCRIPT_DIR.parent
 SCRIPTS_DIR = MCP_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from jobs.manager import job_manager
-from loguru import logger
+from jobs.manager import JobError, JobManager  # noqa: E402
 
-# Create MCP server
+
+JOB_ROOT = Path(
+    os.getenv(
+        "NT_MCP_JOBS_DIR",
+        f"/data1024/macromnex/evidence/{MCP_ROOT.name}/jobs",
+    )
+)
+job_manager = JobManager(JOB_ROOT)
 mcp = FastMCP("nucleotide-transformer")
 
-# ==============================================================================
-# Job Management Tools (for async operations)
-# ==============================================================================
+
+def _sync_timeout() -> float:
+    return float(os.getenv("NT_MCP_SYNC_TIMEOUT", "1800"))
+
+
+def _run_sync(script_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        envelope = job_manager.run_sync(
+            SCRIPTS_DIR / script_name,
+            args,
+            timeout=_sync_timeout(),
+        )
+        return {
+            "job_id": envelope["job_id"],
+            "job_status": envelope["job_status"],
+            "job_dir": envelope["job_dir"],
+            **envelope["result"],
+        }
+    except (JobError, TimeoutError, ValueError, RuntimeError) as error:
+        logger.error(f"{script_name} failed: {error}")
+        return {"status": "error", "error": str(error)}
+
+
+def _validate_sequences(
+    sequences: Optional[List[str]],
+    input_file: Optional[str],
+) -> Optional[dict[str, Any]]:
+    if input_file:
+        return None
+    if sequences is None:
+        return None
+    if not sequences:
+        return {"status": "error", "error": "sequences must not be empty"}
+    if any(not sequence.strip() for sequence in sequences):
+        return {"status": "error", "error": "sequences must not contain empty strings"}
+    return None
+
+
+def _sequence_args(
+    sequences: Optional[List[str]],
+    input_file: Optional[str],
+) -> dict[str, Any]:
+    args: dict[str, Any] = {}
+    if sequences is not None:
+        args["sequences"] = sequences
+    if input_file:
+        args["input"] = input_file
+    return args
+
 
 @mcp.tool()
 def get_job_status(job_id: str) -> dict:
-    """
-    Get the status of a submitted job.
-
-    Args:
-        job_id: The job ID returned from a submit_* function
-
-    Returns:
-        Dictionary with job status, timestamps, and any errors
-    """
+    """Get persisted status for a submitted job."""
     return job_manager.get_job_status(job_id)
+
 
 @mcp.tool()
 def get_job_result(job_id: str) -> dict:
-    """
-    Get the results of a completed job.
-
-    Args:
-        job_id: The job ID of a completed job
-
-    Returns:
-        Dictionary with the job results or error if not completed
-    """
+    """Get a completed job's JSON result manifest and artifacts."""
     return job_manager.get_job_result(job_id)
+
 
 @mcp.tool()
 def get_job_log(job_id: str, tail: int = 50) -> dict:
-    """
-    Get log output from a running or completed job.
-
-    Args:
-        job_id: The job ID to get logs for
-        tail: Number of lines from end (default: 50, use 0 for all)
-
-    Returns:
-        Dictionary with log lines and total line count
-    """
+    """Read the worker log for a job."""
+    if tail < 0:
+        return {"status": "error", "error": "tail must be non-negative"}
     return job_manager.get_job_log(job_id, tail)
+
 
 @mcp.tool()
 def cancel_job(job_id: str) -> dict:
-    """
-    Cancel a running job.
-
-    Args:
-        job_id: The job ID to cancel
-
-    Returns:
-        Success or error message
-    """
+    """Cancel a pending or running job."""
     return job_manager.cancel_job(job_id)
+
 
 @mcp.tool()
 def list_jobs(status: Optional[str] = None) -> dict:
-    """
-    List all submitted jobs.
-
-    Args:
-        status: Filter by status (pending, running, completed, failed, cancelled)
-
-    Returns:
-        List of jobs with their status
-    """
+    """List jobs, optionally filtered by persisted status."""
     return job_manager.list_jobs(status)
 
-# ==============================================================================
-# Synchronous Tools (for fast operations < 10 min)
-# ==============================================================================
 
 @mcp.tool()
 def extract_dna_embeddings(
@@ -104,54 +123,21 @@ def extract_dna_embeddings(
     output_file: Optional[str] = None,
     model: str = "50M_multi_species_v2",
     layer: int = 12,
-    max_positions: int = 32
+    max_positions: int = 32,
 ) -> dict:
-    """
-    Extract DNA sequence embeddings using Nucleotide Transformer (fast operation for <1000 sequences).
+    """Extract DNA embeddings and return a JSON-safe artifact summary."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    args = {
+        **_sequence_args(sequences, input_file),
+        "output": output_file,
+        "model": model,
+        "layer": layer,
+        "max_positions": max_positions,
+    }
+    return _run_sync("dna_embedding.py", args)
 
-    This is the main working tool from the extracted scripts. For large datasets
-    or multiple files, use submit_dna_embeddings for async processing.
-
-    Args:
-        sequences: List of DNA sequences to process
-        input_file: Path to file with DNA sequences (one per line)
-        output_file: Optional output file path to save results
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Layer to extract embeddings from (default: 12)
-        max_positions: Maximum sequence length (default: 32)
-
-    Returns:
-        Dictionary with:
-        - status: "success" or "error"
-        - embeddings_shape: Shape of extracted embeddings [N, 512]
-        - num_sequences: Number of sequences processed
-        - output_file: Path to saved file (if output_file provided)
-        - metadata: Configuration used
-        - error: Error message (if status is "error")
-
-    Example:
-        extract_dna_embeddings(sequences=["ATCGATCGATCG", "GGCCTTAA"], output_file="embeddings.npz")
-    """
-    # Import the script's main function
-    try:
-        from dna_embedding import run_dna_embedding
-
-        result = run_dna_embedding(
-            sequences=sequences,
-            input_file=input_file,
-            output_file=output_file,
-            model=model,
-            layer=layer,
-            max_positions=max_positions
-        )
-        return {"status": "success", **result}
-    except FileNotFoundError as e:
-        return {"status": "error", "error": f"File not found: {e}"}
-    except ValueError as e:
-        return {"status": "error", "error": f"Invalid input: {e}"}
-    except Exception as e:
-        logger.error(f"extract_dna_embeddings failed: {e}")
-        return {"status": "error", "error": str(e)}
 
 @mcp.tool()
 def extract_dna_embeddings_v2(
@@ -160,40 +146,21 @@ def extract_dna_embeddings_v2(
     output_file: Optional[str] = None,
     model: str = "50M_multi_species_v2",
     layer: int = 12,
-    max_positions: int = 32
+    max_positions: int = 32,
 ) -> dict:
-    """
-    Extract DNA sequence embeddings using enhanced script with shared library.
+    """Extract embeddings through the shared-library worker."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    args = {
+        **_sequence_args(sequences, input_file),
+        "output": output_file,
+        "model": model,
+        "layer": layer,
+        "max_positions": max_positions,
+    }
+    return _run_sync("dna_embedding_v2.py", args)
 
-    Enhanced version with better memory management and file format support.
-    For large datasets, use submit_dna_embeddings_v2 for async processing.
-
-    Args:
-        sequences: List of DNA sequences to process
-        input_file: Path to file with DNA sequences (one per line)
-        output_file: Optional output file path to save results
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Layer to extract embeddings from (default: 12)
-        max_positions: Maximum sequence length (default: 32)
-
-    Returns:
-        Dictionary with results or error message
-    """
-    try:
-        from dna_embedding_v2 import run_dna_embedding
-
-        result = run_dna_embedding(
-            sequences=sequences,
-            input_file=input_file,
-            output_file=output_file,
-            model=model,
-            layer=layer,
-            max_positions=max_positions
-        )
-        return {"status": "success", **result}
-    except Exception as e:
-        logger.error(f"extract_dna_embeddings_v2 failed: {e}")
-        return {"status": "error", "error": str(e)}
 
 @mcp.tool()
 def visualize_attention_patterns(
@@ -203,42 +170,22 @@ def visualize_attention_patterns(
     model: str = "50M_multi_species_v2",
     layer: int = 1,
     head: int = 4,
-    dpi: int = 300
+    dpi: int = 300,
 ) -> dict:
-    """
-    Create attention pattern visualizations for DNA sequences (fast operation for <50 sequences).
+    """Create an attention heatmap and return its JSON artifact summary."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    args = {
+        **_sequence_args(sequences, input_file),
+        "output": output_file,
+        "model": model,
+        "layer": layer,
+        "head": head,
+        "dpi": dpi,
+    }
+    return _run_sync("attention_visualization.py", args)
 
-    Generates heatmap visualizations showing how the model attends to different
-    sequence positions. For large datasets, use submit_attention_visualization.
-
-    Args:
-        sequences: List of DNA sequences to visualize
-        input_file: Path to file with DNA sequences (one per line)
-        output_file: Path to save attention plot (PNG format)
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Attention layer to visualize (default: 1)
-        head: Attention head to visualize (default: 4)
-        dpi: Image resolution (default: 300)
-
-    Returns:
-        Dictionary with visualization results and output file path
-    """
-    try:
-        from attention_visualization import run_attention_visualization
-
-        result = run_attention_visualization(
-            sequences=sequences,
-            input_file=input_file,
-            output_file=output_file,
-            model=model,
-            layer=layer,
-            head=head,
-            dpi=dpi
-        )
-        return {"status": "success", **result}
-    except Exception as e:
-        logger.error(f"visualize_attention_patterns failed: {e}")
-        return {"status": "error", "error": str(e)}
 
 @mcp.tool()
 def predict_nucleotide_probabilities(
@@ -247,44 +194,41 @@ def predict_nucleotide_probabilities(
     output_file: Optional[str] = None,
     model: str = "50M_multi_species_v2",
     top_k: int = 5,
-    max_positions: int = 32
+    max_positions: int = 32,
 ) -> dict:
-    """
-    Predict nucleotide probabilities at each sequence position (fast operation for <100 sequences).
+    """Run unmasked token reconstruction and return JSON metrics."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    if top_k <= 0:
+        return {"status": "error", "error": "top_k must be positive"}
+    args = {
+        **_sequence_args(sequences, input_file),
+        "output": output_file,
+        "model": model,
+        "top_k": top_k,
+        "max_positions": max_positions,
+    }
+    return _run_sync("nucleotide_prediction.py", args)
 
-    Analyzes each position in the DNA sequence and predicts the most likely
-    nucleotides with their probabilities. For large datasets, use submit_nucleotide_prediction.
 
-    Args:
-        sequences: List of DNA sequences to analyze
-        input_file: Path to file with DNA sequences (one per line)
-        output_file: Path to save predictions as CSV
-        model: Model name (default: 50M_multi_species_v2)
-        top_k: Number of top predictions per position (default: 5)
-        max_positions: Maximum sequence length (default: 32)
-
-    Returns:
-        Dictionary with prediction results and output file path
-    """
+def _submit(
+    script_name: str,
+    args: dict[str, Any],
+    *,
+    job_name: Optional[str],
+    default_artifact: str,
+) -> dict:
     try:
-        from nucleotide_prediction import run_nucleotide_prediction
-
-        result = run_nucleotide_prediction(
-            sequences=sequences,
-            input_file=input_file,
-            output_file=output_file,
-            model=model,
-            top_k=top_k,
-            max_positions=max_positions
+        return job_manager.submit_job(
+            SCRIPTS_DIR / script_name,
+            args,
+            job_name=job_name,
+            default_artifact_name=default_artifact,
         )
-        return {"status": "success", **result}
-    except Exception as e:
-        logger.error(f"predict_nucleotide_probabilities failed: {e}")
-        return {"status": "error", "error": str(e)}
+    except (OSError, ValueError, RuntimeError) as error:
+        return {"status": "error", "error": str(error)}
 
-# ==============================================================================
-# Submit Tools (for long-running operations > 10 min)
-# ==============================================================================
 
 @mcp.tool()
 def submit_dna_embeddings(
@@ -294,49 +238,27 @@ def submit_dna_embeddings(
     model: str = "50M_multi_species_v2",
     layer: int = 12,
     max_positions: int = 32,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
 ) -> dict:
-    """
-    Submit DNA embedding extraction for background processing (large datasets).
-
-    This operation extracts embeddings for large datasets that take >10 minutes.
-    Suitable for thousands of sequences or multiple large files.
-
-    Args:
-        sequences: List of DNA sequences to process
-        input_file: Path to file with DNA sequences
-        output_dir: Directory to save outputs
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Layer to extract embeddings from (default: 12)
-        max_positions: Maximum sequence length (default: 32)
-        job_name: Optional name for the job
-
-    Returns:
-        Dictionary with job_id for tracking. Use:
-        - get_job_status(job_id) to check progress
-        - get_job_result(job_id) to get results when completed
-        - get_job_log(job_id) to see execution logs
-    """
-    script_path = str(SCRIPTS_DIR / "dna_embedding.py")
-
+    """Submit a persistent DNA embedding worker."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
     args = {
+        **_sequence_args(sequences, input_file),
         "model": model,
         "layer": layer,
-        "max_positions": max_positions
+        "max_positions": max_positions,
     }
-
-    if sequences:
-        args["sequences"] = sequences
-    if input_file:
-        args["input"] = input_file
     if output_dir:
         args["output"] = str(Path(output_dir) / "embeddings.npz")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "dna_embeddings"
+    return _submit(
+        "dna_embedding.py",
+        args,
+        job_name=job_name,
+        default_artifact="embeddings.npz",
     )
+
 
 @mcp.tool()
 def submit_dna_embeddings_v2(
@@ -346,46 +268,27 @@ def submit_dna_embeddings_v2(
     model: str = "50M_multi_species_v2",
     layer: int = 12,
     max_positions: int = 32,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
 ) -> dict:
-    """
-    Submit enhanced DNA embedding extraction for background processing.
-
-    Uses the enhanced version with shared library and better memory management.
-    For large datasets that take >10 minutes to process.
-
-    Args:
-        sequences: List of DNA sequences to process
-        input_file: Path to file with DNA sequences
-        output_dir: Directory to save outputs
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Layer to extract embeddings from (default: 12)
-        max_positions: Maximum sequence length (default: 32)
-        job_name: Optional name for the job
-
-    Returns:
-        Dictionary with job_id for tracking the enhanced embedding extraction
-    """
-    script_path = str(SCRIPTS_DIR / "dna_embedding_v2.py")
-
+    """Submit a persistent shared-library embedding worker."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
     args = {
+        **_sequence_args(sequences, input_file),
         "model": model,
         "layer": layer,
-        "max_positions": max_positions
+        "max_positions": max_positions,
     }
-
-    if sequences:
-        args["sequences"] = sequences
-    if input_file:
-        args["input"] = input_file
     if output_dir:
         args["output"] = str(Path(output_dir) / "embeddings_v2.npz")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "dna_embeddings_v2"
+    return _submit(
+        "dna_embedding_v2.py",
+        args,
+        job_name=job_name,
+        default_artifact="embeddings_v2.npz",
     )
+
 
 @mcp.tool()
 def submit_attention_visualization(
@@ -396,48 +299,28 @@ def submit_attention_visualization(
     layer: int = 1,
     head: int = 4,
     dpi: int = 300,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
 ) -> dict:
-    """
-    Submit attention visualization for background processing (large datasets).
-
-    This operation creates attention visualizations for large datasets that take >10 minutes.
-    Suitable for hundreds of sequences or high-resolution outputs.
-
-    Args:
-        sequences: List of DNA sequences to visualize
-        input_file: Path to file with DNA sequences
-        output_dir: Directory to save outputs
-        model: Model name (default: 50M_multi_species_v2)
-        layer: Attention layer to visualize (default: 1)
-        head: Attention head to visualize (default: 4)
-        dpi: Image resolution (default: 300)
-        job_name: Optional name for the job
-
-    Returns:
-        Dictionary with job_id for tracking the visualization job
-    """
-    script_path = str(SCRIPTS_DIR / "attention_visualization.py")
-
+    """Submit a persistent attention visualization worker."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
     args = {
+        **_sequence_args(sequences, input_file),
         "model": model,
         "layer": layer,
         "head": head,
-        "dpi": dpi
+        "dpi": dpi,
     }
-
-    if sequences:
-        args["sequences"] = sequences
-    if input_file:
-        args["input"] = input_file
     if output_dir:
         args["output"] = str(Path(output_dir) / "attention.png")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "attention_visualization"
+    return _submit(
+        "attention_visualization.py",
+        args,
+        job_name=job_name,
+        default_artifact="attention.png",
     )
+
 
 @mcp.tool()
 def submit_nucleotide_prediction(
@@ -447,50 +330,29 @@ def submit_nucleotide_prediction(
     model: str = "50M_multi_species_v2",
     top_k: int = 5,
     max_positions: int = 32,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
 ) -> dict:
-    """
-    Submit nucleotide prediction for background processing (large datasets).
-
-    This operation predicts nucleotides for large datasets that take >10 minutes.
-    Suitable for thousands of sequences or complex models.
-
-    Args:
-        sequences: List of DNA sequences to analyze
-        input_file: Path to file with DNA sequences
-        output_dir: Directory to save outputs
-        model: Model name (default: 50M_multi_species_v2)
-        top_k: Number of top predictions per position (default: 5)
-        max_positions: Maximum sequence length (default: 32)
-        job_name: Optional name for the job
-
-    Returns:
-        Dictionary with job_id for tracking the prediction job
-    """
-    script_path = str(SCRIPTS_DIR / "nucleotide_prediction.py")
-
+    """Submit a persistent reconstruction metrics worker."""
+    invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    if top_k <= 0:
+        return {"status": "error", "error": "top_k must be positive"}
     args = {
+        **_sequence_args(sequences, input_file),
         "model": model,
         "top_k": top_k,
-        "max_positions": max_positions
+        "max_positions": max_positions,
     }
-
-    if sequences:
-        args["sequences"] = sequences
-    if input_file:
-        args["input"] = input_file
     if output_dir:
         args["output"] = str(Path(output_dir) / "predictions.csv")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "nucleotide_prediction"
+    return _submit(
+        "nucleotide_prediction.py",
+        args,
+        job_name=job_name,
+        default_artifact="predictions.csv",
     )
 
-# ==============================================================================
-# Batch Processing Tools
-# ==============================================================================
 
 @mcp.tool()
 def submit_batch_dna_analysis(
@@ -498,59 +360,31 @@ def submit_batch_dna_analysis(
     analysis_type: str = "embeddings",
     model: str = "50M_multi_species_v2",
     output_dir: Optional[str] = None,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
 ) -> dict:
-    """
-    Submit batch DNA analysis for multiple input files.
-
-    Processes multiple sequence files with the specified analysis type.
-    Suitable for processing many files at once with the same parameters.
-
-    Args:
-        input_files: List of input file paths containing DNA sequences
-        analysis_type: Type of analysis - "embeddings", "attention", or "prediction"
-        model: Model name to use for all files
-        output_dir: Directory to save all outputs
-        job_name: Optional name for the batch job
-
-    Returns:
-        Dictionary with job_id for tracking the batch analysis job
-    """
-    # Determine script based on analysis type
-    script_map = {
-        "embeddings": "dna_embedding.py",
-        "attention": "attention_visualization.py",
-        "prediction": "nucleotide_prediction.py"
-    }
-
-    if analysis_type not in script_map:
+    """Submit a persistent per-file batch analysis."""
+    if not input_files:
+        return {"status": "error", "error": "input_files must not be empty"}
+    if analysis_type not in {"embeddings", "attention", "prediction"}:
         return {
             "status": "error",
-            "error": f"Invalid analysis_type: {analysis_type}. Must be one of: {list(script_map.keys())}"
+            "error": "analysis_type must be embeddings, attention, or prediction",
         }
-
-    script_path = str(SCRIPTS_DIR / script_map[analysis_type])
-
-    # Convert list to comma-separated string for CLI
-    inputs_str = ",".join(input_files)
-
     args = {
-        "input_files": inputs_str,  # Special handling for batch mode
-        "model": model
+        "input_files": input_files,
+        "analysis_type": analysis_type,
+        "model": model,
     }
-
     if output_dir:
         args["output_dir"] = output_dir
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or f"batch_{analysis_type}_{len(input_files)}_files"
+    return _submit(
+        "batch_analysis.py",
+        args,
+        job_name=job_name
+        or f"batch_{analysis_type}_{len(input_files)}_files",
+        default_artifact="manifest.json",
     )
 
-# ==============================================================================
-# Entry Point
-# ==============================================================================
 
 if __name__ == "__main__":
     mcp.run()

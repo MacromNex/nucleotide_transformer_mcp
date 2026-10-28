@@ -17,6 +17,7 @@ Example:
 # Minimal Imports (only essential packages)
 # ==============================================================================
 import argparse
+import sys
 from pathlib import Path
 from typing import Union, Optional, Dict, Any, List
 import json
@@ -30,6 +31,8 @@ import haiku as hk
 
 # Model loading (cannot be inlined - complex neural network)
 from nucleotide_transformer.pretrained import get_pretrained_model
+
+from lib.results import artifact_metadata, write_result_json
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -347,7 +350,27 @@ def run_nucleotide_prediction(
 # ==============================================================================
 # CLI Interface
 # ==============================================================================
-def main():
+def _result_payload(result: Dict[str, Any], output_file: Optional[str]) -> Dict[str, Any]:
+    artifact = None
+    if output_file:
+        artifact = artifact_metadata(output_file)
+    model_config = result["metadata"]["model_config"]
+    return {
+        "status": "success",
+        "operation": "nucleotide_prediction",
+        "model": model_config["model_name"],
+        "top_k": result["metadata"]["top_k"],
+        "max_positions": result["metadata"]["config"]["max_positions"],
+        "num_sequences": result["metadata"]["num_sequences"],
+        "probability_shape": list(result["probabilities"].shape),
+        "metric_semantics": "unmasked_reconstruction",
+        "metrics": result["metrics"],
+        "artifact": artifact,
+        "output_file": result["output_file"],
+    }
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
@@ -359,6 +382,7 @@ def main():
     parser.add_argument('--model', choices=AVAILABLE_MODELS, help='Model to use')
     parser.add_argument('--top-k', type=int, help='Number of top predictions to show')
     parser.add_argument('--max-positions', type=int, help='Maximum sequence positions')
+    parser.add_argument('--result-json', help='Write a JSON execution manifest')
 
     args = parser.parse_args()
 
@@ -401,11 +425,25 @@ def main():
         if result['output_file']:
             print(f"   Saved to: {result['output_file']}")
 
-        return result
+        if args.result_json:
+            write_result_json(
+                args.result_json,
+                _result_payload(result, result["output_file"]),
+            )
+        return 0
 
     except Exception as e:
-        print(f"❌ Error: {e}")
-        return None
+        print(f"❌ Error: {e}", file=sys.stderr)
+        if args.result_json:
+            write_result_json(
+                args.result_json,
+                {
+                    "status": "error",
+                    "operation": "nucleotide_prediction",
+                    "error": str(e),
+                },
+            )
+        return 1
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
