@@ -93,6 +93,31 @@ class JobLifecycleTests(unittest.TestCase):
         result = self.manager.list_jobs("bogus")
         self.assertEqual(result["status"], "error")
 
+    def test_job_directory_defaults_are_resolved_inside_job_dir(self):
+        submission = self.manager.submit_job(
+            self.worker,
+            {},
+            job_name="job-dir-default",
+            job_dir_defaults={"output_dir": "batch-output"},
+        )
+        job_dir = Path(submission["job_dir"])
+        request = json.loads((job_dir / "request.json").read_text())
+        self.manager.cancel_job(submission["job_id"])
+
+        self.assertEqual(
+            request["args"]["output_dir"],
+            str((job_dir / "batch-output").resolve()),
+        )
+
+    def test_job_directory_defaults_reject_path_escape(self):
+        with self.assertRaisesRegex(ValueError, "inside the job directory"):
+            self.manager.submit_job(
+                self.worker,
+                {},
+                job_name="job-dir-escape",
+                job_dir_defaults={"output_dir": "../outside"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -586,16 +586,18 @@ claude mcp health
 ```bash
 # Test server directly
 python -c "
+import asyncio
 from src.server import mcp
 print('Available tools:')
-for name in mcp.list_tools():
+for name in asyncio.run(mcp.get_tools()):
     print(f'  - {name}')
 "
 
 # Test a specific tool
 python -c "
+import asyncio
 from src.server import mcp
-result = mcp.get_tool('extract_dna_embeddings')
+result = asyncio.run(mcp.get_tool('extract_dna_embeddings'))
 print(f'Tool found: {result is not None}')
 "
 ```

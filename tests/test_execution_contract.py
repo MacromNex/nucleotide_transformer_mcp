@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC = PROJECT_ROOT / "src"
@@ -52,6 +53,25 @@ class ExecutionContractTests(unittest.TestCase):
         self.assertEqual(command.count("--sequence"), 1)
         self.assertIn("A", command)
         self.assertIn("B", command)
+
+    def test_model_workers_use_project_cache_under_data_root(self):
+        worker_environment = getattr(
+            manager_module,
+            "model_worker_environment",
+            None,
+        )
+        if worker_environment is None:
+            self.fail("model_worker_environment is not implemented")
+        with patch.dict(os.environ, {}, clear=True):
+            env = worker_environment()
+        cache_root = (
+            "/data1024/macromnex/cache/nucleotide_transformer_mcp/hf"
+            "/nucleotide_transformer"
+        )
+        self.assertEqual(env["XDG_CACHE_HOME"], cache_root)
+        self.assertEqual(env["HF_HOME"], cache_root)
+        self.assertEqual(env["HF_HUB_CACHE"], f"{cache_root}/hub")
+        self.assertNotIn("HF_HUB_OFFLINE", env)
 
     def test_gpu_command_is_wrapped_by_scheduler(self):
         build_script_command = getattr(manager_module, "build_script_command", None)

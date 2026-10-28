@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from loguru import logger
 
@@ -29,6 +29,11 @@ JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 DEFAULT_SCHEDULER = Path("/data1024/macromnex/runtime/gpu/with_gpu.py")
 DEFAULT_PROFILE = "nucleotide_transformer_mcp"
+DATA_ROOT = Path("/data1024/macromnex")
+DEFAULT_CACHE_ROOT = (
+    DATA_ROOT / "cache" / "nucleotide_transformer_mcp" / "hf"
+    / "nucleotide_transformer"
+)
 
 
 class JobStatus(str, Enum):
@@ -76,6 +81,23 @@ def file_metadata(path: Path) -> Dict[str, Any]:
         "sha256": digest.hexdigest(),
         "format": resolved.suffix.lstrip(".").lower(),
     }
+
+
+def model_worker_environment() -> Dict[str, str]:
+    """Return the model cache contract inherited by every worker."""
+    env = os.environ.copy()
+    cache_root = Path(
+        env.get("NT_MCP_CACHE_ROOT") or DEFAULT_CACHE_ROOT
+    ).expanduser().resolve()
+    data_root = DATA_ROOT.resolve()
+    if cache_root != data_root and data_root not in cache_root.parents:
+        raise ValueError(
+            f"NT_MCP_CACHE_ROOT must be inside {data_root}: {cache_root}"
+        )
+    env["XDG_CACHE_HOME"] = str(cache_root)
+    env["HF_HOME"] = str(cache_root)
+    env["HF_HUB_CACHE"] = str(cache_root / "hub")
+    return env
 
 
 def _gpu_present() -> bool:
@@ -220,6 +242,7 @@ class JobManager:
         *,
         default_artifact_name: Optional[str],
         artifact_argument: str,
+        job_dir_defaults: Optional[Mapping[str, str]] = None,
     ) -> tuple[str, Path, Dict[str, Any]]:
         job_id = uuid.uuid4().hex[:8]
         job_dir = self._job_dir(job_id)
@@ -229,6 +252,22 @@ class JobManager:
             request_args[artifact_argument] = str(
                 job_dir / default_artifact_name
             )
+        for key, relative_path in (job_dir_defaults or {}).items():
+            if not isinstance(relative_path, str) or not relative_path.strip():
+                raise ValueError(f"Invalid job directory default: {key}")
+            candidate = Path(relative_path)
+            if candidate.is_absolute():
+                raise ValueError(
+                    f"Job directory default for {key} must be relative"
+                )
+            resolved = (job_dir / candidate).resolve()
+            if resolved != job_dir and job_dir not in resolved.parents:
+                raise ValueError(
+                    f"Job directory default for {key} must stay inside "
+                    "the job directory"
+                )
+            if not request_args.get(key):
+                request_args[key] = str(resolved)
         request = {
             "job_id": job_id,
             "job_name": job_name or f"job_{job_id}",
@@ -262,7 +301,7 @@ class JobManager:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=os.environ.copy(),
+                env=model_worker_environment(),
             )
         status = self._load_status(job_id) or {}
         status["supervisor_pid"] = process.pid
@@ -292,6 +331,7 @@ class JobManager:
         *,
         default_artifact_name: Optional[str] = None,
         artifact_argument: str = "output",
+        job_dir_defaults: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         job_id, job_dir, _ = self._create_job(
             script_path,
@@ -299,6 +339,7 @@ class JobManager:
             job_name,
             default_artifact_name=default_artifact_name,
             artifact_argument=artifact_argument,
+            job_dir_defaults=job_dir_defaults,
         )
         self._start_supervisor(job_id, job_dir)
         logger.info(f"Job {job_id} submitted: {job_name}")
@@ -323,6 +364,7 @@ class JobManager:
             "sync",
             default_artifact_name=None,
             artifact_argument=artifact_argument,
+            job_dir_defaults=None,
         )
         self._start_supervisor(job_id, job_dir)
         status = self.wait_for_terminal(job_id, timeout=timeout)

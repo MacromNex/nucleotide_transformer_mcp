@@ -59,6 +59,12 @@ class InstallContractTests(unittest.TestCase):
         self.assertNotIn("pip check", script)
         self.assertNotIn('"jax>=', script)
 
+    def test_readme_tool_discovery_uses_fastmcp_async_api(self):
+        readme = (PROJECT_ROOT / "README.md").read_text()
+        self.assertNotIn("mcp.list_tools()", readme)
+        self.assertIn("asyncio.run(mcp.get_tools())", readme)
+        self.assertIn("asyncio.run(mcp.get_tool(", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

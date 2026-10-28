@@ -255,7 +255,8 @@ def _submit(
     args: dict[str, Any],
     *,
     job_name: Optional[str],
-    default_artifact: str,
+    default_artifact: Optional[str] = None,
+    job_dir_defaults: Optional[dict[str, str]] = None,
 ) -> dict:
     try:
         return job_manager.submit_job(
@@ -263,6 +264,7 @@ def _submit(
             args,
             job_name=job_name,
             default_artifact_name=default_artifact,
+            job_dir_defaults=job_dir_defaults,
         )
     except (OSError, ValueError, RuntimeError) as error:
         return {"status": "error", "error": str(error)}
@@ -450,7 +452,9 @@ def submit_batch_dna_analysis(
         args,
         job_name=job_name
         or f"batch_{analysis_type}_{len(input_files)}_files",
-        default_artifact="manifest.json",
+        job_dir_defaults=(
+            None if output_dir else {"output_dir": "batch-output"}
+        ),
     )
 
 

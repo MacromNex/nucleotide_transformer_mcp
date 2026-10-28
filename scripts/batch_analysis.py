@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,11 @@ SCRIPT_MAP = {
     "attention": ("attention_visualization.py", "png"),
     "prediction": ("nucleotide_prediction.py", "csv"),
 }
+
+DEFAULT_CACHE_ROOT = Path(
+    "/data1024/macromnex/cache/nucleotide_transformer_mcp/hf"
+    "/nucleotide_transformer"
+)
 
 Runner = Callable[[str, Path, str, Dict[str, Any]], Dict[str, Any]]
 
@@ -34,6 +40,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--result-json")
     return parser
+
+
+def worker_environment() -> Dict[str, str]:
+    """Return the cache environment inherited from the job supervisor."""
+    env = os.environ.copy()
+    env.setdefault("XDG_CACHE_HOME", str(DEFAULT_CACHE_ROOT))
+    env.setdefault("HF_HOME", str(DEFAULT_CACHE_ROOT))
+    env.setdefault("HF_HUB_CACHE", str(DEFAULT_CACHE_ROOT / "hub"))
+    return env
 
 
 def _default_runner(
@@ -66,6 +81,7 @@ def _default_runner(
         capture_output=True,
         text=True,
         check=False,
+        env=worker_environment(),
     )
     payload = read_json(result_json)
     if completed.returncode != 0 or not payload:

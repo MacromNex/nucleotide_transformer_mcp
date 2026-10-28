@@ -1,10 +1,12 @@
 """Regression tests for the per-file batch worker."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = PROJECT_ROOT / "scripts"
@@ -13,6 +15,102 @@ if str(SCRIPTS) not in sys.path:
 
 
 class BatchAnalysisTests(unittest.TestCase):
+    def _submit_with_capture(self, **kwargs):
+        captured = {}
+
+        def fake_submit(script, args, **submit_kwargs):
+            captured.update(script=script, args=args, kwargs=submit_kwargs)
+            return {"status": "submitted", "job_id": "12345678"}
+
+        server = PROJECT_ROOT / "src" / "server.py"
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "server_batch_under_test",
+            server,
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with patch.object(
+            module.job_manager,
+            "submit_job",
+            side_effect=fake_submit,
+        ):
+            result = module.submit_batch_dna_analysis.fn(**kwargs)
+        return result, captured
+
+    def test_batch_worker_uses_project_cache_inside_data_root(self):
+        try:
+            from batch_analysis import worker_environment
+        except ImportError as error:
+            self.fail(f"worker_environment is missing: {error}")
+
+        with patch.dict(os.environ, {}, clear=True):
+            env = worker_environment()
+
+        self.assertEqual(
+            env["XDG_CACHE_HOME"],
+            "/data1024/macromnex/cache/nucleotide_transformer_mcp/hf"
+            "/nucleotide_transformer",
+        )
+        self.assertEqual(
+            env["HF_HOME"],
+            "/data1024/macromnex/cache/nucleotide_transformer_mcp/hf"
+            "/nucleotide_transformer",
+        )
+        self.assertEqual(
+            env["HF_HUB_CACHE"],
+            "/data1024/macromnex/cache/nucleotide_transformer_mcp/hf"
+            "/nucleotide_transformer/hub",
+        )
+
+    def test_batch_submit_does_not_inject_output_flag(self):
+        with tempfile.TemporaryDirectory(
+            dir="/data1024/macromnex/tmp/nucleotide_transformer_mcp"
+        ) as directory:
+            root = Path(directory)
+            allowed = root / "output"
+            allowed.mkdir()
+
+            env = {
+                "NT_MCP_JOBS_DIR": str(root / "jobs"),
+                "NT_MCP_ALLOWED_OUTPUT_ROOTS": str(allowed),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                result, captured = self._submit_with_capture(
+                    input_files=[str(root / "first.txt")],
+                    analysis_type="embeddings",
+                    output_dir=str(allowed),
+                )
+
+        self.assertEqual(result["status"], "submitted")
+        self.assertNotIn("output", captured["args"])
+        self.assertIsNone(captured["kwargs"].get("default_artifact_name"))
+
+    def test_batch_submit_uses_job_directory_when_output_dir_omitted(self):
+        with tempfile.TemporaryDirectory(
+            dir="/data1024/macromnex/tmp/nucleotide_transformer_mcp"
+        ) as directory:
+            root = Path(directory)
+            allowed = root / "output"
+            allowed.mkdir()
+            env = {
+                "NT_MCP_JOBS_DIR": str(root / "jobs"),
+                "NT_MCP_ALLOWED_OUTPUT_ROOTS": str(allowed),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                result, captured = self._submit_with_capture(
+                    input_files=[str(root / "first.txt")],
+                    analysis_type="embeddings",
+                )
+
+        self.assertEqual(result["status"], "submitted")
+        self.assertEqual(
+            captured["kwargs"]["job_dir_defaults"],
+            {"output_dir": "batch-output"},
+        )
+        self.assertNotIn("output", captured["args"])
+
     def test_each_input_file_produces_an_entry(self):
         try:
             from batch_analysis import run_batch
