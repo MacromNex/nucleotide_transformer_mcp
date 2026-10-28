@@ -29,7 +29,13 @@ import jax.numpy as jnp
 sys.path.insert(0, str(Path(__file__).parent))
 from lib.io import load_sequences_from_file, save_embeddings_npz, load_json_config
 from lib.models import load_nucleotide_model_for_embedding, tokenize_dna_sequences, AVAILABLE_MODELS
+from lib.config import normalize_config, validate_runtime_config
 from lib.results import artifact_metadata, write_result_json
+from lib.validation import (
+    approved_output_roots,
+    validate_output_path,
+    validate_sequences,
+)
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -116,7 +122,10 @@ def run_dna_embedding(
         >>> print(result['mean_embeddings'].shape)
     """
     # Setup configuration
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    config = validate_runtime_config(
+        {**DEFAULT_CONFIG, **normalize_config(config), **kwargs},
+        require_layer=True,
+    )
 
     # Load sequences
     if input_file:
@@ -124,11 +133,20 @@ def run_dna_embedding(
         if not input_file.exists():
             raise FileNotFoundError(f"Input file not found: {input_file}")
         sequences = load_sequences_from_file(input_file)
-    elif not sequences:
+    elif sequences is None:
         sequences = config["default_sequences"]
-
-    if not sequences:
-        raise ValueError("No sequences provided")
+    sequences = validate_sequences(
+        sequences,
+        max_positions=config["max_positions"],
+    )
+    output_path = (
+        validate_output_path(
+            output_file,
+            allowed_roots=approved_output_roots(),
+        )
+        if output_file
+        else None
+    )
 
     # Load model using shared library
     parameters, forward_fn, tokenizer, model_config = load_nucleotide_model_for_embedding(
@@ -168,8 +186,7 @@ def run_dna_embedding(
     }
 
     # Save output if requested using shared library
-    if output_file:
-        output_path = Path(output_file)
+    if output_path:
         save_data = {
             "embeddings": result["mean_embeddings"],
             "sequences": sequences,
@@ -221,20 +238,20 @@ def main() -> int:
     args = parser.parse_args()
 
     # Load config if provided using shared library
-    config = None
-    if args.config:
-        config = load_json_config(args.config)
-
-    # Override config with CLI args
-    overrides = {}
-    if args.model:
-        overrides['model'] = args.model
-    if args.layer is not None:
-        overrides['layer'] = args.layer
-    if args.max_positions is not None:
-        overrides['max_positions'] = args.max_positions
-
     try:
+        config = None
+        if args.config:
+            config = load_json_config(args.config)
+
+        # Override config with CLI args
+        overrides = {}
+        if args.model:
+            overrides['model'] = args.model
+        if args.layer is not None:
+            overrides['layer'] = args.layer
+        if args.max_positions is not None:
+            overrides['max_positions'] = args.max_positions
+
         # Run embedding extraction
         result = run_dna_embedding(
             sequences=args.sequences,

@@ -35,8 +35,14 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 # Model loading (cannot be inlined - complex neural network)
 from nucleotide_transformer.pretrained import get_pretrained_model
 
+from lib.config import normalize_config, validate_runtime_config
 from lib.results import artifact_metadata, write_result_json
 from lib.tokens import content_token_indices
+from lib.validation import (
+    approved_output_roots,
+    validate_output_path,
+    validate_sequences,
+)
 from lib.visualization import normalize_attention_submatrix
 
 # ==============================================================================
@@ -248,7 +254,11 @@ def run_attention_visualization(
         >>> print(result['attention_stats'][0]['max_attention'])
     """
     # Setup configuration
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    config = validate_runtime_config(
+        {**DEFAULT_CONFIG, **normalize_config(config), **kwargs},
+        require_layer=True,
+        require_head=True,
+    )
 
     # Load sequences
     if input_file:
@@ -256,11 +266,20 @@ def run_attention_visualization(
         if not input_file.exists():
             raise FileNotFoundError(f"Input file not found: {input_file}")
         sequences = load_sequences_from_file(input_file)
-    elif not sequences:
+    elif sequences is None:
         sequences = config["default_sequences"]
-
-    if not sequences:
-        raise ValueError("No sequences provided")
+    sequences = validate_sequences(
+        sequences,
+        max_positions=config["max_positions"],
+    )
+    output_path = (
+        validate_output_path(
+            output_file,
+            allowed_roots=approved_output_roots(),
+        )
+        if output_file
+        else None
+    )
 
     # Load model
     parameters, forward_fn, tokenizer, model_config = load_nucleotide_model_attention(
@@ -307,8 +326,7 @@ def run_attention_visualization(
     }
 
     # Save output if requested
-    if output_file:
-        output_path = Path(output_file)
+    if output_path:
         save_attention_plot(fig, output_path, config["dpi"])
         result["output_file"] = str(output_path)
 
@@ -356,24 +374,21 @@ def main() -> int:
     args = parser.parse_args()
 
     # Load config if provided
-    config = None
-    if args.config:
-        with open(args.config) as f:
-            config = json.load(f)
-
-    # Fix config structure for nested model config
-    if config and 'model' in config and isinstance(config['model'], dict):
-        if 'name' in config['model']:
-            config['model'] = config['model']['name']
-
-    # Override config with CLI args
-    overrides = {}
-    for arg, value in [('model', args.model), ('layer', args.layer), ('head', args.head),
-                       ('max_positions', args.max_positions), ('dpi', args.dpi)]:
-        if value is not None:
-            overrides[arg] = value
-
     try:
+        config = None
+        if args.config:
+            from lib.config import load_json_config
+
+            config = load_json_config(args.config)
+
+        # Override config with CLI args
+        overrides = {}
+        for arg, value in [('model', args.model), ('layer', args.layer),
+                           ('head', args.head), ('max_positions', args.max_positions),
+                           ('dpi', args.dpi)]:
+            if value is not None:
+                overrides[arg] = value
+
         # Run attention visualization
         result = run_attention_visualization(
             sequences=args.sequences,

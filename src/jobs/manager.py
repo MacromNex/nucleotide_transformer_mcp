@@ -406,13 +406,19 @@ class JobManager:
         return message
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
-        status = self._load_status(job_id)
+        try:
+            status = self._load_status(job_id)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
         if not status:
             return {"status": "error", "error": f"Job {job_id} not found"}
         return status
 
     def get_job_result(self, job_id: str) -> Dict[str, Any]:
-        status = self._load_status(job_id)
+        try:
+            status = self._load_status(job_id)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
         if not status:
             return {"status": "error", "error": f"Job {job_id} not found"}
         if status["status"] != JobStatus.COMPLETED.value:
@@ -437,7 +443,10 @@ class JobManager:
         }
 
     def get_job_log(self, job_id: str, tail: int = 50) -> Dict[str, Any]:
-        job_dir = self._job_dir(job_id)
+        try:
+            job_dir = self._job_dir(job_id)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
         log_file = job_dir / "job.log"
         if not log_file.exists():
             return {"status": "error", "error": f"Log not found for job {job_id}"}
@@ -452,7 +461,10 @@ class JobManager:
         }
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
-        status = self._load_status(job_id)
+        try:
+            status = self._load_status(job_id)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
         if not status:
             return {"status": "error", "error": f"Job {job_id} not found"}
         if status["status"] in TERMINAL_STATUSES:

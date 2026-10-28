@@ -23,6 +23,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from jobs.manager import JobError, JobManager  # noqa: E402
+from lib.validation import (  # noqa: E402
+    approved_output_roots,
+    validate_output_path,
+)
 
 
 JOB_ROOT = Path(
@@ -84,6 +88,28 @@ def _sequence_args(
     return args
 
 
+def _validated_output(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    try:
+        return str(
+            validate_output_path(
+                path,
+                allowed_roots=approved_output_roots(),
+            )
+        )
+    except ValueError as error:
+        raise ValueError(str(error)) from error
+
+
+def _output_error(path: Optional[str]) -> Optional[dict[str, Any]]:
+    try:
+        _validated_output(path)
+    except ValueError as error:
+        return {"status": "error", "error": str(error)}
+    return None
+
+
 @mcp.tool()
 def get_job_status(job_id: str) -> dict:
     """Get persisted status for a submitted job."""
@@ -129,6 +155,9 @@ def extract_dna_embeddings(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    invalid = _output_error(output_file)
+    if invalid:
+        return invalid
     args = {
         **_sequence_args(sequences, input_file),
         "output": output_file,
@@ -150,6 +179,9 @@ def extract_dna_embeddings_v2(
 ) -> dict:
     """Extract embeddings through the shared-library worker."""
     invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    invalid = _output_error(output_file)
     if invalid:
         return invalid
     args = {
@@ -176,6 +208,9 @@ def visualize_attention_patterns(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    invalid = _output_error(output_file)
+    if invalid:
+        return invalid
     args = {
         **_sequence_args(sequences, input_file),
         "output": output_file,
@@ -198,6 +233,9 @@ def predict_nucleotide_probabilities(
 ) -> dict:
     """Run unmasked token reconstruction and return JSON metrics."""
     invalid = _validate_sequences(sequences, input_file)
+    if invalid:
+        return invalid
+    invalid = _output_error(output_file)
     if invalid:
         return invalid
     if top_k <= 0:
@@ -244,6 +282,12 @@ def submit_dna_embeddings(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    if output_dir:
+        invalid = _output_error(
+            str(Path(output_dir) / "embeddings.npz")
+        )
+        if invalid:
+            return invalid
     args = {
         **_sequence_args(sequences, input_file),
         "model": model,
@@ -274,6 +318,12 @@ def submit_dna_embeddings_v2(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    if output_dir:
+        invalid = _output_error(
+            str(Path(output_dir) / "embeddings_v2.npz")
+        )
+        if invalid:
+            return invalid
     args = {
         **_sequence_args(sequences, input_file),
         "model": model,
@@ -305,6 +355,12 @@ def submit_attention_visualization(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    if output_dir:
+        invalid = _output_error(
+            str(Path(output_dir) / "attention.png")
+        )
+        if invalid:
+            return invalid
     args = {
         **_sequence_args(sequences, input_file),
         "model": model,
@@ -336,6 +392,12 @@ def submit_nucleotide_prediction(
     invalid = _validate_sequences(sequences, input_file)
     if invalid:
         return invalid
+    if output_dir:
+        invalid = _output_error(
+            str(Path(output_dir) / "predictions.csv")
+        )
+        if invalid:
+            return invalid
     if top_k <= 0:
         return {"status": "error", "error": "top_k must be positive"}
     args = {
@@ -370,6 +432,12 @@ def submit_batch_dna_analysis(
             "status": "error",
             "error": "analysis_type must be embeddings, attention, or prediction",
         }
+    if output_dir:
+        invalid = _output_error(
+            str(Path(output_dir) / "batch-manifest.json")
+        )
+        if invalid:
+            return invalid
     args = {
         "input_files": input_files,
         "analysis_type": analysis_type,

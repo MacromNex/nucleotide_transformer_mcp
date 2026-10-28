@@ -5,9 +5,9 @@ These are extracted and simplified from repo code to minimize dependencies.
 """
 from pathlib import Path
 from typing import Union, Any, List, Dict
-import json
 import csv
 import numpy as np
+from .config import load_json_config as _load_json_config
 
 def load_sequences_from_file(file_path: Path) -> List[str]:
     """Load DNA sequences from text file. Inlined for simplicity."""
@@ -70,12 +70,4 @@ def save_predictions_csv(results: List[Dict], metrics: Dict, file_path: Path) ->
 
 def load_json_config(file_path: Union[str, Path]) -> Dict[str, Any]:
     """Load JSON configuration file with model structure fixing."""
-    with open(file_path) as f:
-        config = json.load(f)
-
-    # Fix config structure for nested model config
-    if 'model' in config and isinstance(config['model'], dict):
-        if 'name' in config['model']:
-            config['model'] = config['model']['name']
-
-    return config
+    return _load_json_config(file_path)

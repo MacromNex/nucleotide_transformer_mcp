@@ -33,7 +33,10 @@ def read_json(path: str | Path) -> Any:
 
 
 def artifact_metadata(path: str | Path) -> Dict[str, Any]:
-    artifact = Path(path).resolve()
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise ValueError(f"Artifact path must not be a symlink: {candidate}")
+    artifact = candidate.resolve()
     if not artifact.is_file() or artifact.stat().st_size == 0:
         raise ValueError(f"Artifact is missing or empty: {artifact}")
     digest = hashlib.sha256()
@@ -49,7 +52,10 @@ def artifact_metadata(path: str | Path) -> Dict[str, Any]:
 
 
 def write_result_json(path: str | Path, payload: Dict[str, Any]) -> None:
-    target = Path(path).resolve()
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise ValueError(f"Result path must not be a symlink: {candidate}")
+    target = candidate.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     temporary.write_text(
