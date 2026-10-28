@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -188,6 +189,7 @@ class JobManager:
         ).resolve()
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._supervisors: Dict[str, subprocess.Popen] = {}
+        self._reapers: Dict[str, threading.Thread] = {}
         logger.info(f"JobManager initialized with jobs_dir: {self.jobs_dir}")
         if reconcile:
             self.reconcile()
@@ -266,7 +268,21 @@ class JobManager:
         status["supervisor_pid"] = process.pid
         self._save_status(job_id, status)
         self._supervisors[job_id] = process
+        reaper = threading.Thread(
+            target=self._wait_supervisor,
+            args=(job_id, process),
+            daemon=True,
+        )
+        self._reapers[job_id] = reaper
+        reaper.start()
         return process
+
+    def _wait_supervisor(self, job_id: str, process: subprocess.Popen) -> None:
+        try:
+            process.wait()
+        finally:
+            self._supervisors.pop(job_id, None)
+            self._reapers.pop(job_id, None)
 
     def submit_job(
         self,
@@ -469,6 +485,7 @@ class JobManager:
             }
         )
         self._save_status(job_id, status)
+        self._reap(job_id)
         return {"status": "success", "message": f"Job {job_id} cancelled"}
 
     def list_jobs(self, status_filter: Optional[str] = None) -> Dict[str, Any]:

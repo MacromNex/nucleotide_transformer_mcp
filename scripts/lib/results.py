@@ -25,6 +25,13 @@ def to_jsonable(value: Any) -> Any:
     return value
 
 
+def read_json(path: str | Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def artifact_metadata(path: str | Path) -> Dict[str, Any]:
     artifact = Path(path).resolve()
     if not artifact.is_file() or artifact.stat().st_size == 0:
