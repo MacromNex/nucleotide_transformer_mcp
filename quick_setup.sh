@@ -19,7 +19,7 @@ fi
     --extra-index-url https://download.pytorch.org/whl/cpu \
     -r requirements.lock.txt
 ./env/bin/pip install --no-deps -r requirements-upstream.txt
-./env/bin/python -c "from src.server import mcp; assert len(mcp.get_tools()) == 14"
+./env/bin/python scripts/healthcheck.py
 
 echo "Setup complete for Nucleotide Transformer MCP!"
 echo "To activate: source ./env/bin/activate"
