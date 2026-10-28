@@ -11,6 +11,49 @@ if str(SCRIPTS) not in sys.path:
 
 
 class ScientificSemanticsTests(unittest.TestCase):
+    def test_prediction_csv_includes_actual_probability(self):
+        import csv
+        import numpy as np
+        import tempfile
+        from nucleotide_prediction import (
+            calculate_prediction_metrics,
+            save_predictions_csv,
+        )
+
+        results = [
+            {
+                "sequence_id": 1,
+                "sequence": "AAA",
+                "positions": [
+                    {
+                        "position": 1,
+                        "actual_token": "AAA",
+                        "actual_probability": 0.2,
+                        "predictions": [
+                            {
+                                "token": "CCC",
+                                "probability": 0.7,
+                                "is_correct": False,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory(
+            dir="/data1024/macromnex/tmp/nucleotide_transformer_mcp"
+        ) as directory:
+            target = Path(directory) / "prediction.csv"
+            save_predictions_csv(
+                results,
+                calculate_prediction_metrics(results),
+                target,
+            )
+            with target.open() as handle:
+                row = next(csv.DictReader(handle))
+
+        self.assertAlmostEqual(float(row["actual_probability"]), 0.2)
+
     def test_only_lowercase_pad_tokens_are_padding(self):
         try:
             from lib.tokens import content_token_count, is_padding_token

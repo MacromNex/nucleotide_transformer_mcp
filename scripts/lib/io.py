@@ -34,6 +34,7 @@ def save_predictions_csv(results: List[Dict], metrics: Dict, file_path: Path) ->
         # Write header
         writer.writerow([
             'sequence_id', 'sequence', 'position', 'actual_token',
+            'actual_probability',
             'predicted_token_1', 'probability_1',
             'predicted_token_2', 'probability_2',
             'predicted_token_3', 'probability_3',
@@ -49,7 +50,8 @@ def save_predictions_csv(results: List[Dict], metrics: Dict, file_path: Path) ->
                     seq_result['sequence_id'],
                     seq_result['sequence'],
                     pos_result['position'],
-                    pos_result['actual_token']
+                    pos_result['actual_token'],
+                    pos_result['actual_probability'],
                 ]
 
                 # Add top 5 predictions
