@@ -8,6 +8,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = PROJECT_ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
+TOOLS = PROJECT_ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
 
 
 class ScientificSemanticsTests(unittest.TestCase):
@@ -192,6 +195,15 @@ class ScientificSemanticsTests(unittest.TestCase):
             metrics["metric_semantics"],
             "unmasked_reconstruction",
         )
+
+    def test_attention_oracle_metric_accepts_identical_tensors(self):
+        import numpy as np
+        from compare_attention_oracles import metric
+
+        matrix = np.arange(16, dtype=np.float32).reshape(4, 4)
+        comparison = metric(matrix, matrix.copy())
+        self.assertAlmostEqual(comparison["cosine"], 1.0, places=6)
+        self.assertEqual(comparison["max_abs_error"], 0.0)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,13 @@ class InstallContractTests(unittest.TestCase):
         self.assertIn("asyncio.run(mcp.get_tools())", readme)
         self.assertIn("asyncio.run(mcp.get_tool(", readme)
 
+    def test_readme_cli_aliases_match_argument_parsers(self):
+        readme = (PROJECT_ROOT / "README.md").read_text()
+        self.assertNotIn("--sequences, -s", readme)
+        self.assertNotIn("--model, -m", readme)
+        self.assertNotIn("--layer, -l", readme)
+        self.assertNotIn("default: stdout", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

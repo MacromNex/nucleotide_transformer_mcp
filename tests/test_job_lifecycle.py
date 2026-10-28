@@ -118,6 +118,37 @@ class JobLifecycleTests(unittest.TestCase):
                 job_dir_defaults={"output_dir": "../outside"},
             )
 
+    def test_concurrent_jobs_can_be_cancelled_independently(self):
+        running = []
+        for index in range(2):
+            running.append(
+                self.manager.submit_job(
+                    self.worker,
+                    {"sleep": 30},
+                    job_name=f"concurrent-{index}",
+                )
+            )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            statuses = [
+                self.manager.get_job_status(item["job_id"])["status"]
+                for item in running
+            ]
+            if statuses == ["running", "running"]:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"jobs did not both start: {statuses}")
+
+        cancelled = self.manager.cancel_job(running[0]["job_id"])
+        self.assertEqual(cancelled["status"], "success")
+        time.sleep(1.2)
+        first = self.manager.get_job_status(running[0]["job_id"])
+        second = self.manager.get_job_status(running[1]["job_id"])
+        self.assertEqual(first["status"], "cancelled")
+        self.assertEqual(second["status"], "running")
+        self.manager.cancel_job(running[1]["job_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

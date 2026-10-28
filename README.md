@@ -136,11 +136,11 @@ python scripts/dna_embedding.py \
 ```
 
 **Parameters:**
-- `--sequences, -s`: DNA sequences as strings (required if no input file)
+- `--sequences`: DNA sequences as strings (required if no input file)
 - `--input, -i`: Path to file with sequences (one per line) (required if no sequences)
-- `--output, -o`: Output NPZ file path (default: stdout)
-- `--model, -m`: Model name (default: 50M_multi_species_v2)
-- `--layer, -l`: Layer to extract embeddings from (default: 12)
+- `--output, -o`: Output NPZ file path (optional; no file is written when omitted)
+- `--model`: Model name (default: 50M_multi_species_v2)
+- `--layer`: Layer to extract embeddings from (default: 12)
 - `--max-positions`: Maximum sequence length (default: 32)
 - `--config, -c`: JSON configuration file (optional)
 
@@ -164,10 +164,10 @@ python scripts/attention_visualization.py \
 ```
 
 **Parameters:**
-- `--sequences, -s`: DNA sequences to visualize
+- `--sequences`: DNA sequences to visualize
 - `--input, -i`: Path to file with sequences
 - `--output, -o`: Output PNG file path
-- `--layer, -l`: Attention layer to visualize (default: 1)
+- `--layer`: Attention layer to visualize (default: 1)
 - `--head`: Attention head number (default: 4)
 - `--dpi`: Image resolution (default: 300)
 
@@ -188,7 +188,7 @@ python scripts/nucleotide_prediction.py \
 ```
 
 **Parameters:**
-- `--sequences, -s`: DNA sequences to analyze
+- `--sequences`: DNA sequences to analyze
 - `--input, -i`: Path to file with sequences
 - `--output, -o`: Output CSV file path
 - `--top-k`: Number of top predictions per position (default: 5)
