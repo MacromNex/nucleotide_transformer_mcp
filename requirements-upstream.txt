@@ -1,0 +1,1 @@
+nucleotide-transformer @ git+https://github.com/instadeepai/nucleotide-transformer@2dc37b86e16a6970fbc731751f7719d9f676f7f9

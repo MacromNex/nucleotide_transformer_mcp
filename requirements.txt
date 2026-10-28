@@ -1,15 +1,20 @@
-# Core MCP server dependencies
-fastmcp>=2.14.1
-loguru
+# Runtime is Python 3.10.
+fastmcp==2.14.1
+mcp==1.24.0
+mcp-types==2.3.0
+pydantic==2.13.5
+pydantic-settings==2.13.1
+loguru==0.7.3
 
-# Scientific computing dependencies
-numpy
-jax
-dm-haiku
+numpy==1.26.4
+jax==0.6.2
+jaxlib==0.6.2
+dm-haiku==0.0.16
+huggingface-hub==0.36.0
+joblib==1.5.2
 
-# Nucleotide Transformer dependencies
-nucleotide-transformer
+matplotlib==3.10.8
+transformers==4.57.3
+torch==2.7.1+cpu
 
-# Additional dependencies that might be needed
-transformers
-matplotlib  # for visualization
+einops==0.8.1
