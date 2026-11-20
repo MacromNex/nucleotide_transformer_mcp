@@ -443,14 +443,14 @@ Predict nucleotide probabilities for @examples/data/sample_sequences.txt with to
 for analysis in promoters genes intergenic; do
   echo "Processing $analysis sequences..."
   python scripts/dna_embedding.py \
-    --input "data/${analysis}_sequences.txt" \
+    --input "examples/data/${analysis}_sequences.txt" \
     --output "results/${analysis}_embeddings.npz"
 done
 ```
 
 **Using MCP (in Claude Code):**
 ```
-Submit batch DNA analysis for files ["data/promoters_sequences.txt", "data/genes_sequences.txt", "data/intergenic_sequences.txt"] with analysis_type "embeddings" and output_dir "batch_results/"
+Submit batch DNA analysis for files ["examples/data/promoters_sequences.txt", "examples/data/genes_sequences.txt", "examples/data/intergenic_sequences.txt"] with analysis_type "embeddings" and output_dir "batch_results/"
 ```
 
 ### Example 5: Long-Running Job Workflow
