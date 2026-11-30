@@ -1,0 +1,35 @@
+{
+  "mcp_name": "nucleotide_transformer_mcp",
+  "image": "nucleotide_transformer_mcp:latest",
+  "image_size": "3.09GB",
+  "gpu": false,
+  "docker_args": [],
+  "docker_volumes": [],
+  "weights_baked": [
+    "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species (jax_model/hyperparams.json, jax_model/pytree_ckpt.joblib) -> /opt/cache/nucleotide_transformer/50M_multi_species_v2",
+    "InstaDeepAI/nucleotide-transformer-v2-100m-multi-species (jax_model/hyperparams.json, jax_model/pytree_ckpt.joblib) -> /opt/cache/nucleotide_transformer/100M_multi_species_v2"
+  ],
+  "smoke_test": {
+    "initialize": "pass",
+    "tools_list": 14,
+    "sync_call": {
+      "tool": "predict_nucleotide_probabilities",
+      "result": "fail",
+      "evidence": "Model ran and wrote the CSV (row: 1,ATTCCGAAATCGCTGACCGATCGTACGAAA,1,ATTCCG,ATTCCG,0.979448139667511,...,True) but the MCP response failed: 'Unable to serialize unknown type: <class numpy.ndarray>' (pre-existing tool bug, see known_issues)"
+    },
+    "async_job": {
+      "tool": "submit_nucleotide_prediction",
+      "result": "fail",
+      "detail": "job runs to 'completed' (exit 0) but get_job_result fails: 'Failed to load result: Expecting value: line 1 column 1 (char 0)'"
+    }
+  },
+  "known_issues": [
+    "All four sync model tools (extract_dna_embeddings, extract_dna_embeddings_v2, visualize_attention_patterns, predict_nucleotide_probabilities) return dicts containing numpy.ndarray (e.g. scripts/dna_embedding.py:198-199 'mean_embeddings'); fastmcp 2.14.1 cannot serialize them, so the tool call returns isError even though the model ran and output files are written. Same fastmcp version in the local env, so not Docker-specific. The submit_* tools work.",
+    "nucleotide_transformer.pretrained.download_ckpt_and_hyperparams prints 'Downloading model's ...' to stdout on every model load (even when cached); appears as non-JSON stdout during sync calls.",
+    "src/jobs/manager.py:93-97 passes a list of sequences as repeated '--sequences X' flags, but the scripts use argparse nargs='+', so only the last sequence is used in submit_* jobs with more than one sequence.",
+    "Image uses CPU JAX (jax==0.6.2, matching the working local env, whose jaxlib has no CUDA plugin). Larger models (500M/2B5) work but are slow on CPU and are downloaded lazily from Hugging Face.",
+    "nucleotide_transformer installed with --no-deps: its setup.py install_requires pulls torch/scanpy/flax/cellxgene that the MCP code paths never import.",
+    "src/jobs/manager.py:103-104 appends '--output <job_dir>/result.json' and get_job_result parses it as JSON, but the scripts write CSV/NPZ/PNG to --output (e.g. scripts/nucleotide_prediction.py writes predictions CSV), so get_job_result always fails for submit_* jobs even though the job completed and produced output."
+  ],
+  "status": "partial"
+}

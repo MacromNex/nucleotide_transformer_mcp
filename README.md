@@ -2,6 +2,29 @@
 
 > DNA sequence analysis using Nucleotide Transformer deep learning models via Model Context Protocol (MCP)
 
+## Quick Start with Docker
+
+### Approach 1: Pull Pre-built Image from GitHub
+```bash
+docker pull ghcr.io/macromnex/nucleotide_transformer_mcp:latest
+claude mcp add nucleotide-transformer -- docker run -i --rm --user `id -u`:`id -g` -v `pwd`:`pwd` ghcr.io/macromnex/nucleotide_transformer_mcp:latest
+```
+
+### Approach 2: Build Docker Image Locally
+```bash
+git clone https://github.com/MacromNex/nucleotide_transformer_mcp.git
+cd nucleotide_transformer_mcp
+docker build -t nucleotide_transformer_mcp:latest .
+claude mcp add nucleotide-transformer -- docker run -i --rm --user `id -u`:`id -g` -v `pwd`:`pwd` nucleotide_transformer_mcp:latest
+```
+
+**Note:** Run from your project directory; `` `pwd` `` is mounted so the server can read your inputs and write outputs.
+Use absolute paths under that directory for input and output files.
+
+The image runs JAX on CPU (no GPU flags needed). The `50M_multi_species_v2` (default) and `100M_multi_species_v2`
+checkpoints are baked in; other models are downloaded from Hugging Face on first use into the container's cache
+(lost with `--rm`). To keep them, add `-v $HOME/.cache/nucleotide_transformer:/opt/cache/nucleotide_transformer`.
+
 ## Table of Contents
 - [Overview](#overview)
 - [Installation](#installation)
